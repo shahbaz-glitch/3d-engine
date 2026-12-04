@@ -23,6 +23,29 @@ jobs:
       - name: Checkout Repo
         uses: actions/checkout@v4
 
+      - name: Verify Repo Files
+        run: |
+          echo "=== Repo Root Files ==="
+          ls -la
+          # Fix case mismatch in root automatically (e.g. cmakelists.txt -> CMakeLists.txt)
+          if [ ! -f "CMakeLists.txt" ]; then
+            FOUND_CMAKE=$(find . -maxdepth 1 -iname "cmakelists.txt" | head -n 1)
+            if [ -n "$FOUND_CMAKE" ]; then
+              echo "Renaming $FOUND_CMAKE -> CMakeLists.txt"
+              mv "$FOUND_CMAKE" CMakeLists.txt
+            else
+              echo "ERROR: CMakeLists.txt repo ke root mein nahi mili!"
+              echo "Repo mein ye files mili hain:"
+              find . -maxdepth 3 -not -path './.git*'
+              exit 1
+            fi
+          fi
+          if [ ! -f "main.cpp" ]; then
+            echo "ERROR: main.cpp repo ke root mein nahi mili!"
+            find . -maxdepth 3 -not -path './.git*'
+            exit 1
+          fi
+
       - name: Setup JDK 21
         uses: actions/setup-java@v4
         with:
@@ -57,14 +80,15 @@ jobs:
           echo "tag=${TAG:-main}" >> $GITHUB_OUTPUT
           echo "Using Filament: ${TAG:-main}"
 
-      - name: Cache Filament Android (arm64-v8a)
+      - name: Cache Filament Android (arm64-v8a + gltfio)
         id: cache-filament
         uses: actions/cache@v4
         with:
           path: prebuilt/filament-arm64
-          key: filament-arm64-${{ steps.filament_meta.outputs.tag }}-ndk-${{ env.NDK_VERSION }}-gles32-v4
+          key: filament-arm64-${{ steps.filament_meta.outputs.tag }}-ndk-${{ env.NDK_VERSION }}-gles32-gltfio-v5
+          save-always: true
 
-      - name: Build Filament (arm64-v8a, OpenGL ES 3.2 + filagui)
+      - name: Build Filament (arm64-v8a, OpenGL ES 3.2 + filagui + gltfio)
         if: steps.cache-filament.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 --branch "${{ steps.filament_meta.outputs.tag }}" \
@@ -89,7 +113,7 @@ jobs:
           IMPORT_DIR=$(dirname "${IMPORT_FILE#third_party/filament/}")
           echo "Found ImportExecutables: $IMPORT_FILE -> IMPORT_EXECUTABLES_DIR=$IMPORT_DIR"
 
-          # 2. Android arm64-v8a — build ONLY required static libraries (skips filamat/draco/tests)
+          # 2. Android arm64-v8a static libraries (core + UI + 3D glTF/GLB model loader)
           cmake -S third_party/filament -B build-filament-android -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
@@ -103,7 +127,7 @@ jobs:
             -DFILAMENT_SUPPORTS_VULKAN=OFF
 
           cmake --build build-filament-android --target \
-            filament backend filagui imgui ibl ktxreader image camutils -j$(nproc)
+            filament backend filagui imgui ibl ktxreader image camutils gltfio_core -j$(nproc)
 
           # 3. Collect built .a archives and all headers cleanly
           mkdir -p prebuilt/filament-arm64/lib/arm64-v8a
@@ -317,7 +341,7 @@ jobs:
           EOF
 
       - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
+        run: gradle assembleDebug --console=plain
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
