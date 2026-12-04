@@ -14,7 +14,7 @@
 #include <utils/EntityManager.h>
 #include <utils/Path.h>
 
-#include "engine_api.h"
+#include "api.h"
 
 struct AppState {
     SDL_Window* window = nullptr;
