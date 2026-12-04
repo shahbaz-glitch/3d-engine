@@ -78,14 +78,14 @@ jobs:
           echo "tag=${TAG:-main}" >> $GITHUB_OUTPUT
           echo "Using Filament: ${TAG:-main}"
 
-      - name: Restore Filament Cache (arm64-v8a + gltfio)
+      - name: Restore Filament Cache (arm64-v8a + gltfio + iblprefilter)
         id: cache-filament
         uses: actions/cache/restore@v5
         with:
           path: prebuilt/filament-arm64
-          key: filament-arm64-${{ steps.filament_meta.outputs.tag }}-ndk-${{ env.NDK_VERSION }}-gles32-gltfio-v5
+          key: filament-arm64-${{ steps.filament_meta.outputs.tag }}-ndk-${{ env.NDK_VERSION }}-gles32-full-v6
 
-      - name: Build Filament (arm64-v8a, OpenGL ES 3.2 + filagui + gltfio)
+      - name: Build Filament (arm64-v8a, OpenGL ES 3.2 + filagui + gltfio + iblprefilter)
         if: steps.cache-filament.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 --branch "${{ steps.filament_meta.outputs.tag }}" \
@@ -110,7 +110,7 @@ jobs:
           IMPORT_DIR=$(dirname "${IMPORT_FILE#third_party/filament/}")
           echo "Found ImportExecutables: $IMPORT_FILE -> IMPORT_EXECUTABLES_DIR=$IMPORT_DIR"
 
-          # 2. Android arm64-v8a static libraries (core + UI + 3D glTF/GLB model loader)
+          # 2. Android arm64-v8a static libraries (core + UI + 3D models + GPU HDRI reflections)
           cmake -S third_party/filament -B build-filament-android -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
@@ -123,8 +123,14 @@ jobs:
             -DFILAMENT_SKIP_SDL2=ON \
             -DFILAMENT_SUPPORTS_VULKAN=OFF
 
-          cmake --build build-filament-android --target \
-            filament backend filagui imgui ibl ktxreader image camutils gltfio_core -j$(nproc)
+          TARGETS="filament backend filagui imgui ibl ktxreader image camutils gltfio_core"
+          for opt in filament-iblprefilter uberarchive; do
+            if ninja -C build-filament-android -t query "$opt" >/dev/null 2>&1; then
+              TARGETS="$TARGETS $opt"
+            fi
+          done
+          echo "Building Filament targets: $TARGETS"
+          cmake --build build-filament-android --target $TARGETS -j$(nproc)
 
           # 3. Collect built .a archives and all headers cleanly
           mkdir -p prebuilt/filament-arm64/lib/arm64-v8a
@@ -202,7 +208,7 @@ jobs:
         uses: actions/cache/save@v5
         with:
           path: prebuilt/filament-arm64
-          key: filament-arm64-${{ steps.filament_meta.outputs.tag }}-ndk-${{ env.NDK_VERSION }}-gles32-gltfio-v5
+          key: filament-arm64-${{ steps.filament_meta.outputs.tag }}-ndk-${{ env.NDK_VERSION }}-gles32-full-v6
 
       - name: Fetch SDL3 (${{ env.SDL3_VERSION }})
         run: |
@@ -271,7 +277,7 @@ jobs:
                   minSdk = ${MIN_SDK}
                   targetSdk = ${TARGET_SDK}
                   versionCode = 1
-                  versionName = "0.1-step1"
+                  versionName = "1.0-step1"
 
                   ndk {
                       abiFilters += "arm64-v8a"
