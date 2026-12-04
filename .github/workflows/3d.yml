@@ -354,7 +354,7 @@ jobs:
         run: gradle assembleDebug --console=plain
 
       - name: Upload APK
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: My3DEngine-arm64-APK
           path: app/build/outputs/apk/debug/app-debug.apk
