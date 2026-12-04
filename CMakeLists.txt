@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-# Disable C++20 module dependency scanning (fixes clang-scan-deps error with Android NDK)
+# Disable C++20 module dependency scanning (fixes clang-scan-deps with Android NDK)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF CACHE BOOL "" FORCE)
 
 project(My3DEngine LANGUAGES C CXX)
@@ -8,6 +8,9 @@ project(My3DEngine LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Android 15/16 16KB page-size alignment for all shared libraries (SDL3 + main)
+add_link_options(-Wl,-z,max-page-size=16384)
 
 # Build SDL3 as shared library (required by SDLActivity on Android)
 set(SDL_SHARED ON CACHE BOOL "" FORCE)
@@ -25,6 +28,9 @@ add_library(main SHARED
     main.cpp
     ${ACTION_SOURCES}
 )
+
+# Fast optimized native engine code even in Debug APK builds
+target_compile_options(main PRIVATE -O2)
 
 target_include_directories(main PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/action"
