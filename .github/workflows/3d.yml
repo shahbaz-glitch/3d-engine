@@ -45,7 +45,6 @@ jobs:
             "build-tools;${BUILD_TOOLS}" \
             "cmake;3.31.6"
 
-          # Requested NDK install (fallback to canary channel if needed)
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --channel=3 "ndk;${NDK_VERSION}" || \
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;${NDK_VERSION}"
 
@@ -63,7 +62,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: prebuilt/filament-arm64
-          key: filament-arm64-${{ steps.filament_meta.outputs.tag }}-ndk-${{ env.NDK_VERSION }}-gles32-v3
+          key: filament-arm64-${{ steps.filament_meta.outputs.tag }}-ndk-${{ env.NDK_VERSION }}-gles32-v4
 
       - name: Build Filament (arm64-v8a, OpenGL ES 3.2 + filagui)
         if: steps.cache-filament.outputs.cache-hit != 'true'
@@ -81,44 +80,111 @@ jobs:
             -DFILAMENT_SUPPORTS_VULKAN=OFF
           cmake --build third_party/filament/out/cmake-release --target matc resgen cmgen uberz -j$(nproc)
 
-          # Auto-detect where Filament generated ImportExecutables-Release.cmake
+          # Auto-detect ImportExecutables-Release.cmake
           IMPORT_FILE=$(find third_party/filament -name "ImportExecutables-Release.cmake" | head -n 1)
           if [ -z "$IMPORT_FILE" ]; then
             echo "ERROR: ImportExecutables-Release.cmake not found!"
-            find third_party/filament/out -maxdepth 3 -name "*.cmake" || true
             exit 1
           fi
           IMPORT_DIR=$(dirname "${IMPORT_FILE#third_party/filament/}")
           echo "Found ImportExecutables: $IMPORT_FILE -> IMPORT_EXECUTABLES_DIR=$IMPORT_DIR"
 
-          # 2. Android arm64-v8a static libraries
+          # 2. Android arm64-v8a — build ONLY required static libraries (skips filamat/draco/tests)
           cmake -S third_party/filament -B build-filament-android -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-${MIN_SDK} \
             -DANDROID_STL=c++_shared \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
             -DIMPORT_EXECUTABLES_DIR="$IMPORT_DIR" \
             -DFILAMENT_SKIP_SAMPLES=ON \
             -DFILAMENT_SKIP_SDL2=ON \
-            -DFILAMENT_SUPPORTS_VULKAN=OFF \
-            -DCMAKE_INSTALL_PREFIX="$(pwd)/prebuilt/filament-arm64"
+            -DFILAMENT_SUPPORTS_VULKAN=OFF
 
-          cmake --build build-filament-android --target install filagui imgui -j$(nproc)
+          cmake --build build-filament-android --target \
+            filament backend filagui imgui ibl ktxreader image camutils -j$(nproc)
 
-          # Collect all built .a libs & ImGui/filagui/stb headers cleanly
+          # 3. Collect built .a archives and all headers cleanly
           mkdir -p prebuilt/filament-arm64/lib/arm64-v8a
           mkdir -p prebuilt/filament-arm64/include/imgui
           mkdir -p prebuilt/filament-arm64/include/stb
+
           find build-filament-android -name "*.a" -exec cp -n {} prebuilt/filament-arm64/lib/arm64-v8a/ \;
-          cp -r third_party/filament/libs/filagui/include/filagui prebuilt/filament-arm64/include/
+
+          cp -r third_party/filament/filament/include/. prebuilt/filament-arm64/include/
+          cp -r third_party/filament/filament/backend/include/. prebuilt/filament-arm64/include/
+          for lib_inc in third_party/filament/libs/*/include; do
+            [ -d "$lib_inc" ] && cp -r "$lib_inc/." prebuilt/filament-arm64/include/
+          done
           find third_party/filament/third_party/imgui -maxdepth 2 -name "*.h" -exec cp -n {} prebuilt/filament-arm64/include/imgui/ \;
           find third_party/filament/third_party/stb -maxdepth 2 -name "*.h" -exec cp -n {} prebuilt/filament-arm64/include/stb/ \;
 
+          # 4. Verify PlatformEGL symbols exist in libbackend.a; compile fallback if CMake skipped it
+          python3 - << 'PYEOF'
+          import glob, json, os, shlex, subprocess, sys
+
+          ndk = os.environ["NDK_HOME"]
+          llvm_nm = os.path.join(ndk, "toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm")
+          llvm_ar = os.path.join(ndk, "toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar")
+          lib_dir = "prebuilt/filament-arm64/lib/arm64-v8a"
+          libs = sorted(glob.glob(os.path.join(lib_dir, "*.a")))
+
+          nm_out = subprocess.run(
+              [llvm_nm, "--defined-only", "-C", *libs],
+              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+          ).stdout
+
+          if "PlatformEGL::Config::Config" in nm_out:
+              print("VERIFIED: PlatformEGL symbols present in Filament archives.")
+              sys.exit(0)
+
+          print("WARNING: PlatformEGL symbols missing — compiling PlatformEGL.cpp fallback...")
+          with open("build-filament-android/compile_commands.json") as f:
+              cmds = json.load(f)
+
+          entry = next((c for c in cmds if c["file"].endswith("PlatformEGLAndroid.cpp")), None)
+          if not entry:
+              print("ERROR: PlatformEGLAndroid.cpp not found in compile_commands.json")
+              sys.exit(1)
+
+          src = entry["file"]
+          egl_src = os.path.join(os.path.dirname(src), "PlatformEGL.cpp")
+          if not os.path.exists(egl_src):
+              print(f"ERROR: {egl_src} not found")
+              sys.exit(1)
+
+          obj_out = os.path.abspath("build-filament-android/PlatformEGL_fix.cpp.o")
+          args = shlex.split(entry["command"])
+          new_args = []
+          i = 0
+          while i < len(args):
+              if args[i] == "-o" and i + 1 < len(args):
+                  new_args.extend(["-o", obj_out])
+                  i += 2
+              elif args[i] == src or args[i].endswith("PlatformEGLAndroid.cpp"):
+                  new_args.append(egl_src)
+                  i += 1
+              else:
+                  new_args.append(args[i])
+                  i += 1
+
+          subprocess.run(new_args, cwd=entry["directory"], check=True)
+          subprocess.run([llvm_ar, "rcs", os.path.join(lib_dir, "libbackend.a"), obj_out], check=True)
+          print("FIXED: PlatformEGL.cpp compiled and archived into libbackend.a.")
+          PYEOF
+
+          ls -lh prebuilt/filament-arm64/lib/arm64-v8a/
+
       - name: Fetch SDL3 (${{ env.SDL3_VERSION }})
         run: |
-          git clone --depth 1 --branch "release-${SDL3_VERSION}" \
-            https://github.com/libsdl-org/SDL.git third_party/SDL
+          if ! git clone --depth 1 --branch "release-${SDL3_VERSION}" \
+            https://github.com/libsdl-org/SDL.git third_party/SDL; then
+            echo "Tag release-${SDL3_VERSION} not found, falling back to latest release-3.* tag..."
+            LATEST_SDL3=$(git ls-remote --tags --refs https://github.com/libsdl-org/SDL.git "refs/tags/release-3.*" | awk -F/ '{print $NF}' | sort -V | tail -n 1)
+            echo "Using SDL3 tag: ${LATEST_SDL3}"
+            git clone --depth 1 --branch "${LATEST_SDL3}" https://github.com/libsdl-org/SDL.git third_party/SDL
+          fi
 
       - name: Generate Android Gradle Project
         run: |
@@ -245,7 +311,7 @@ jobs:
           public class MainActivity extends SDLActivity {
               @Override
               protected String[] getLibraries() {
-                  return new String[] { "SDL3", "main" };
+                  return new String[] { "c++_shared", "SDL3", "main" };
               }
           }
           EOF
