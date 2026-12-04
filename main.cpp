@@ -2,6 +2,9 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
+#include <android/native_window.h>
+#include <dlfcn.h>
+
 #include <filagui/ImGuiHelper.h>
 #include <filament/Camera.h>
 #include <filament/Engine.h>
@@ -16,6 +19,9 @@
 
 #include "api.h"
 
+constexpr float TARGET_FPS = 120.0f;
+constexpr Uint64 TARGET_FRAME_NS = static_cast<Uint64>(1'000'000'000.0 / TARGET_FPS);
+
 struct AppState {
     SDL_Window* window = nullptr;
     filament::SwapChain* swapChain = nullptr;
@@ -26,13 +32,27 @@ struct AppState {
 
     EngineContext ctx{};
     bool paused = false;
-    Uint64 lastTicksNs = 0;
+    Uint64 lastFrameNs = 0;
+    Uint64 fpsWindowStartNs = 0;
+    uint32_t fpsFrameCount = 0;
     float uiScale = 2.5f;
 };
 
 static void* getAndroidNativeWindow(SDL_Window* window) {
     SDL_PropertiesID props = SDL_GetWindowProperties(window);
     return SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
+}
+
+// Safe on minSdk 26; activates native 120Hz display sync on Android 11+ (API 30+)
+static void setNativeWindowFrameRate(void* nativeWindow, float hz) {
+    if (!nativeWindow) return;
+    using SetFrameRateFn = int32_t (*)(ANativeWindow*, float, int8_t);
+    static auto fn = reinterpret_cast<SetFrameRateFn>(
+        dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate"));
+    if (fn) {
+        // 0 = ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT
+        fn(static_cast<ANativeWindow*>(nativeWindow), hz, 0);
+    }
 }
 
 static void updateViewport(AppState* app, int w, int h) {
@@ -77,6 +97,8 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[]) {
         return SDL_APP_FAILURE;
     }
 
+    setNativeWindowFrameRate(nativeWindow, TARGET_FPS);
+
     // Start Filament on OpenGL ES 3.2 backend
     app->ctx.engine = filament::Engine::create(filament::Engine::Backend::OPENGL);
     app->swapChain = app->ctx.engine->createSwapChain(nativeWindow);
@@ -84,6 +106,26 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[]) {
     app->ctx.scene = app->ctx.engine->createScene();
     app->ctx.view = app->ctx.engine->createView();
     app->uiView = app->ctx.engine->createView();
+
+    // Production VSync & Frame Pacing (120 FPS target)
+    filament::Renderer::DisplayInfo displayInfo{};
+    displayInfo.refreshRate = TARGET_FPS;
+    app->renderer->setDisplayInfo(displayInfo);
+
+    filament::Renderer::FrameRateOptions frameOpts{};
+    frameOpts.interval = 1;
+    frameOpts.headRoomRatio = 0.0f;
+    frameOpts.scaleRate = 0.125f;
+    frameOpts.history = 15;
+    app->renderer->setFrameRateOptions(frameOpts);
+
+    // Dynamic Resolution (keeps 120 FPS smooth under heavy 3D load)
+    filament::View::DynamicResolutionOptions dynRes{};
+    dynRes.enabled = true;
+    dynRes.minScale = {0.65f, 0.65f};
+    dynRes.maxScale = {1.0f, 1.0f};
+    dynRes.quality = filament::View::QualityLevel::HIGH;
+    app->ctx.view->setDynamicResolutionOptions(dynRes);
 
     app->cameraEntity = utils::EntityManager::get().create();
     app->ctx.camera = app->ctx.engine->createCamera(app->cameraEntity);
@@ -98,7 +140,7 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[]) {
                           .build(*app->ctx.engine);
     app->ctx.scene->setSkybox(app->ctx.skybox);
 
-    // Transparent UI View for ImGui overlay
+    // Transparent UI View for crisp full-res ImGui overlay
     app->uiView->setPostProcessingEnabled(false);
     app->uiView->setShadowingEnabled(false);
     app->uiView->setBlendMode(filament::View::BlendMode::TRANSLUCENT);
@@ -118,7 +160,9 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[]) {
         action->onInit(app->ctx);
     }
 
-    app->lastTicksNs = SDL_GetTicksNS();
+    Uint64 now = SDL_GetTicksNS();
+    app->lastFrameNs = now;
+    app->fpsWindowStartNs = now;
     return SDL_APP_CONTINUE;
 }
 
@@ -140,10 +184,14 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event) {
 
         case SDL_EVENT_DID_ENTER_FOREGROUND:
             if (void* nw = getAndroidNativeWindow(app->window)) {
+                setNativeWindowFrameRate(nw, TARGET_FPS);
                 app->swapChain = app->ctx.engine->createSwapChain(nw);
                 int w = 0, h = 0;
                 SDL_GetWindowSizeInPixels(app->window, &w, &h);
                 updateViewport(app, w, h);
+                app->lastFrameNs = SDL_GetTicksNS();
+                app->fpsWindowStartNs = app->lastFrameNs;
+                app->fpsFrameCount = 0;
                 app->paused = false;
             }
             break;
@@ -187,11 +235,10 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
         return SDL_APP_CONTINUE;
     }
 
-    Uint64 now = SDL_GetTicksNS();
-    float dt = static_cast<float>(now - app->lastTicksNs) / 1e9f;
-    if (dt <= 0.0f || dt > 0.25f) dt = 1.0f / 60.0f;
-    app->lastTicksNs = now;
-    app->ctx.fps = (dt > 0.0f) ? (1.0f / dt) : 0.0f;
+    Uint64 frameStartNs = SDL_GetTicksNS();
+    float dt = static_cast<float>(frameStartNs - app->lastFrameNs) / 1e9f;
+    if (dt <= 0.0f || dt > 0.25f) dt = 1.0f / TARGET_FPS;
+    app->lastFrameNs = frameStartNs;
 
     for (IAction* action : ActionRegistry::all()) {
         action->onUpdate(app->ctx, dt);
@@ -207,6 +254,24 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
         app->renderer->render(app->ctx.view);
         app->renderer->render(app->uiView);
         app->renderer->endFrame();
+
+        // Update real rendered FPS every 0.25s for clean readout
+        app->fpsFrameCount++;
+        Uint64 now = SDL_GetTicksNS();
+        Uint64 windowNs = now - app->fpsWindowStartNs;
+        if (windowNs >= 250'000'000ULL) {
+            app->ctx.fps = static_cast<float>(app->fpsFrameCount) * 1e9f / static_cast<float>(windowNs);
+            app->fpsFrameCount = 0;
+            app->fpsWindowStartNs = now;
+        }
+    } else {
+        SDL_Delay(1);
+    }
+
+    // Pace CPU loop cleanly to TARGET_FPS (120 FPS)
+    Uint64 elapsedNs = SDL_GetTicksNS() - frameStartNs;
+    if (elapsedNs < TARGET_FRAME_NS) {
+        SDL_DelayNS(TARGET_FRAME_NS - elapsedNs);
     }
 
     return SDL_APP_CONTINUE;
