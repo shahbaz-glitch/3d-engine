@@ -33,18 +33,23 @@ target_include_directories(main PRIVATE
 set(FILAMENT_LIB_DIR "${FILAMENT_PREBUILT_DIR}/lib/arm64-v8a")
 set(FILAMENT_LIB_NAMES
     filagui
+    filagui_resources
     imgui
     filament
+    shaders
     backend
     bluegl
     filabridge
     filaflat
     utils
     geometry
+    camutils
     ibl
     ktxreader
     image
     smol-v
+    uberarchive
+    zstd
 )
 
 set(FILAMENT_LIBS "")
