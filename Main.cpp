@@ -1,0 +1,239 @@
+#define SDL_MAIN_USE_CALLBACKS 1
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+
+#include <filagui/ImGuiHelper.h>
+#include <filament/Camera.h>
+#include <filament/Engine.h>
+#include <filament/Renderer.h>
+#include <filament/Scene.h>
+#include <filament/Skybox.h>
+#include <filament/SwapChain.h>
+#include <filament/View.h>
+#include <filament/Viewport.h>
+#include <utils/EntityManager.h>
+#include <utils/Path.h>
+
+#include "engine_api.h"
+
+struct AppState {
+    SDL_Window* window = nullptr;
+    filament::SwapChain* swapChain = nullptr;
+    filament::Renderer* renderer = nullptr;
+    filament::View* uiView = nullptr;
+    filagui::ImGuiHelper* imgui = nullptr;
+    utils::Entity cameraEntity;
+
+    EngineContext ctx{};
+    bool paused = false;
+    Uint64 lastTicksNs = 0;
+    float uiScale = 2.5f;
+};
+
+static void* getAndroidNativeWindow(SDL_Window* window) {
+    SDL_PropertiesID props = SDL_GetWindowProperties(window);
+    return SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
+}
+
+static void updateViewport(AppState* app, int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    app->ctx.width = w;
+    app->ctx.height = h;
+
+    app->ctx.view->setViewport({0, 0, static_cast<uint32_t>(w), static_cast<uint32_t>(h)});
+    app->uiView->setViewport({0, 0, static_cast<uint32_t>(w), static_cast<uint32_t>(h)});
+
+    double aspect = static_cast<double>(w) / static_cast<double>(h);
+    app->ctx.camera->setProjection(45.0, aspect, 0.1, 200.0, filament::Camera::Fov::VERTICAL);
+
+    if (app->imgui) {
+        int logicalW = static_cast<int>(w / app->uiScale);
+        int logicalH = static_cast<int>(h / app->uiScale);
+        app->imgui->setDisplaySize(logicalW, logicalH, app->uiScale, app->uiScale);
+    }
+}
+
+SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[]) {
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
+        SDL_Log("SDL_Init failed: %s", SDL_GetError());
+        return SDL_APP_FAILURE;
+    }
+
+    auto* app = new AppState();
+    *appstate = app;
+
+    // No SDL_WINDOW_OPENGL flag: Filament owns OpenGL ES 3.2 context directly
+    app->window = SDL_CreateWindow("My 3D Engine", 0, 0, SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE);
+    if (!app->window) {
+        SDL_Log("SDL_CreateWindow failed: %s", SDL_GetError());
+        return SDL_APP_FAILURE;
+    }
+
+    void* nativeWindow = getAndroidNativeWindow(app->window);
+    if (!nativeWindow) {
+        SDL_Log("Failed to acquire ANativeWindow from SDL3");
+        return SDL_APP_FAILURE;
+    }
+
+    // Start Filament on OpenGL ES 3.2 backend
+    app->ctx.engine = filament::Engine::create(filament::Engine::Backend::OPENGL);
+    app->swapChain = app->ctx.engine->createSwapChain(nativeWindow);
+    app->renderer = app->ctx.engine->createRenderer();
+    app->ctx.scene = app->ctx.engine->createScene();
+    app->ctx.view = app->ctx.engine->createView();
+    app->uiView = app->ctx.engine->createView();
+
+    app->cameraEntity = utils::EntityManager::get().create();
+    app->ctx.camera = app->ctx.engine->createCamera(app->cameraEntity);
+    app->ctx.camera->lookAt({0.0, 1.5, 4.0}, {0.0, 0.0, 0.0}, {0.0, 1.0, 0.0});
+
+    app->ctx.view->setScene(app->ctx.scene);
+    app->ctx.view->setCamera(app->ctx.camera);
+
+    // Default solid skybox until HDRI Skybox action loads
+    app->ctx.skybox = filament::Skybox::Builder()
+                          .color({0.07f, 0.13f, 0.22f, 1.0f})
+                          .build(*app->ctx.engine);
+    app->ctx.scene->setSkybox(app->ctx.skybox);
+
+    // Transparent UI View for ImGui overlay
+    app->uiView->setPostProcessingEnabled(false);
+    app->uiView->setShadowingEnabled(false);
+    app->uiView->setBlendMode(filament::View::BlendMode::TRANSLUCENT);
+
+    app->imgui = new filagui::ImGuiHelper(app->ctx.engine, app->uiView, utils::Path(""));
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::StyleColorsDark();
+    ImGui::GetStyle().WindowRounding = 8.0f;
+    ImGui::GetStyle().FrameRounding = 6.0f;
+
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(app->window, &w, &h);
+    updateViewport(app, w, h);
+
+    // Initialize all registered actions from action/ folder
+    for (IAction* action : ActionRegistry::all()) {
+        action->onInit(app->ctx);
+    }
+
+    app->lastTicksNs = SDL_GetTicksNS();
+    return SDL_APP_CONTINUE;
+}
+
+SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event) {
+    auto* app = static_cast<AppState*>(appstate);
+    ImGuiIO& io = ImGui::GetIO();
+
+    switch (event->type) {
+        case SDL_EVENT_QUIT:
+            return SDL_APP_SUCCESS;
+
+        case SDL_EVENT_WILL_ENTER_BACKGROUND:
+            app->paused = true;
+            if (app->swapChain) {
+                app->ctx.engine->destroy(app->swapChain);
+                app->swapChain = nullptr;
+            }
+            break;
+
+        case SDL_EVENT_DID_ENTER_FOREGROUND:
+            if (void* nw = getAndroidNativeWindow(app->window)) {
+                app->swapChain = app->ctx.engine->createSwapChain(nw);
+                int w = 0, h = 0;
+                SDL_GetWindowSizeInPixels(app->window, &w, &h);
+                updateViewport(app, w, h);
+                app->paused = false;
+            }
+            break;
+
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        case SDL_EVENT_WINDOW_RESIZED: {
+            int w = 0, h = 0;
+            SDL_GetWindowSizeInPixels(app->window, &w, &h);
+            updateViewport(app, w, h);
+            break;
+        }
+
+        case SDL_EVENT_FINGER_DOWN:
+            io.AddMousePosEvent(event->tfinger.x * io.DisplaySize.x,
+                                event->tfinger.y * io.DisplaySize.y);
+            io.AddMouseButtonEvent(0, true);
+            break;
+
+        case SDL_EVENT_FINGER_UP:
+            io.AddMousePosEvent(event->tfinger.x * io.DisplaySize.x,
+                                event->tfinger.y * io.DisplaySize.y);
+            io.AddMouseButtonEvent(0, false);
+            break;
+
+        case SDL_EVENT_FINGER_MOTION:
+            io.AddMousePosEvent(event->tfinger.x * io.DisplaySize.x,
+                                event->tfinger.y * io.DisplaySize.y);
+            break;
+
+        default:
+            break;
+    }
+
+    return SDL_APP_CONTINUE;
+}
+
+SDL_AppResult SDL_AppIterate(void* appstate) {
+    auto* app = static_cast<AppState*>(appstate);
+    if (app->paused || !app->swapChain) {
+        SDL_Delay(16);
+        return SDL_APP_CONTINUE;
+    }
+
+    Uint64 now = SDL_GetTicksNS();
+    float dt = static_cast<float>(now - app->lastTicksNs) / 1e9f;
+    if (dt <= 0.0f || dt > 0.25f) dt = 1.0f / 60.0f;
+    app->lastTicksNs = now;
+    app->ctx.fps = (dt > 0.0f) ? (1.0f / dt) : 0.0f;
+
+    for (IAction* action : ActionRegistry::all()) {
+        action->onUpdate(app->ctx, dt);
+    }
+
+    app->imgui->render(dt, [app](filament::Engine*, filament::View*) {
+        for (IAction* action : ActionRegistry::all()) {
+            action->onGui(app->ctx);
+        }
+    });
+
+    if (app->renderer->beginFrame(app->swapChain)) {
+        app->renderer->render(app->ctx.view);
+        app->renderer->render(app->uiView);
+        app->renderer->endFrame();
+    }
+
+    return SDL_APP_CONTINUE;
+}
+
+void SDL_AppQuit(void* appstate, SDL_AppResult result) {
+    auto* app = static_cast<AppState*>(appstate);
+    if (!app) return;
+
+    for (IAction* action : ActionRegistry::all()) {
+        action->onShutdown(app->ctx);
+    }
+
+    delete app->imgui;
+    if (app->ctx.engine) {
+        if (app->ctx.skybox) app->ctx.engine->destroy(app->ctx.skybox);
+        app->ctx.engine->destroyCameraComponent(app->cameraEntity);
+        utils::EntityManager::get().destroy(app->cameraEntity);
+        app->ctx.engine->destroy(app->uiView);
+        app->ctx.engine->destroy(app->ctx.view);
+        app->ctx.engine->destroy(app->ctx.scene);
+        app->ctx.engine->destroy(app->renderer);
+        if (app->swapChain) app->ctx.engine->destroy(app->swapChain);
+        filament::Engine::destroy(&app->ctx.engine);
+    }
+
+    if (app->window) SDL_DestroyWindow(app->window);
+    delete app;
+    SDL_Quit();
+}
