@@ -1,7 +1,9 @@
 #pragma once
 
+#include <SDL3/SDL.h>
 #include <filament/Camera.h>
 #include <filament/Engine.h>
+#include <filament/IndirectLight.h>
 #include <filament/Scene.h>
 #include <filament/Skybox.h>
 #include <filament/View.h>
@@ -14,15 +16,18 @@ struct EngineContext {
     filament::View* view = nullptr;
     filament::Camera* camera = nullptr;
     filament::Skybox* skybox = nullptr;
+    filament::IndirectLight* indirectLight = nullptr;
     int width = 0;
     int height = 0;
     float fps = 0.0f;
+    bool uiWantsTouch = false;
 };
 
 struct IAction {
     virtual ~IAction() = default;
     virtual const char* name() const = 0;
     virtual void onInit(EngineContext& ctx) {}
+    virtual void onEvent(EngineContext& ctx, const SDL_Event& event) {}
     virtual void onUpdate(EngineContext& ctx, float dt) {}
     virtual void onGui(EngineContext& ctx) {}
     virtual void onShutdown(EngineContext& ctx) {}
