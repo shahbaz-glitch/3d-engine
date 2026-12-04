@@ -63,7 +63,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: prebuilt/filament-arm64
-          key: filament-arm64-${{ steps.filament_meta.outputs.tag }}-ndk-${{ env.NDK_VERSION }}-gles32
+          key: filament-arm64-${{ steps.filament_meta.outputs.tag }}-ndk-${{ env.NDK_VERSION }}-gles32-v2
 
       - name: Build Filament (arm64-v8a, OpenGL ES 3.2 + filagui)
         if: steps.cache-filament.outputs.cache-hit != 'true'
@@ -71,8 +71,8 @@ jobs:
           git clone --depth 1 --branch "${{ steps.filament_meta.outputs.tag }}" \
             https://github.com/google/filament.git third_party/filament
 
-          # 1. Host tools (matc, resgen, uberz)
-          cmake -S third_party/filament -B build-filament-host -G Ninja \
+          # 1. Host tools (inside third_party/filament/out/cmake-release)
+          cmake -S third_party/filament -B third_party/filament/out/cmake-release -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
@@ -80,7 +80,10 @@ jobs:
             -DFILAMENT_SKIP_SDL2=ON \
             -DFILAMENT_ENABLE_JAVA=OFF \
             -DFILAMENT_SUPPORTS_VULKAN=OFF
-          cmake --build build-filament-host --target matc resgen uberz -j$(nproc)
+          cmake --build third_party/filament/out/cmake-release --target matc resgen uberz -j$(nproc)
+
+          # Verify ImportExecutables exists before Android configure
+          ls -l third_party/filament/out/cmake-release/ImportExecutables-Release.cmake
 
           # 2. Android arm64-v8a static libraries
           cmake -S third_party/filament -B build-filament-android -G Ninja \
@@ -89,7 +92,7 @@ jobs:
             -DANDROID_PLATFORM=android-${MIN_SDK} \
             -DANDROID_STL=c++_shared \
             -DCMAKE_BUILD_TYPE=Release \
-            -DIMPORT_EXECUTABLES_DIR="$(pwd)/build-filament-host" \
+            -DIMPORT_EXECUTABLES_DIR=out/cmake-release \
             -DFILAMENT_SKIP_SAMPLES=ON \
             -DFILAMENT_SKIP_SDL2=ON \
             -DFILAMENT_ENABLE_JAVA=OFF \
@@ -104,8 +107,8 @@ jobs:
           mkdir -p prebuilt/filament-arm64/include/stb
           find build-filament-android -name "*.a" -exec cp -n {} prebuilt/filament-arm64/lib/arm64-v8a/ \;
           cp -r third_party/filament/libs/filagui/include/filagui prebuilt/filament-arm64/include/
-          cp third_party/filament/third_party/imgui/*.h prebuilt/filament-arm64/include/imgui/
-          cp third_party/filament/third_party/stb/*.h prebuilt/filament-arm64/include/stb/
+          find third_party/filament/third_party/imgui -maxdepth 2 -name "*.h" -exec cp -n {} prebuilt/filament-arm64/include/imgui/ \;
+          find third_party/filament/third_party/stb -maxdepth 2 -name "*.h" -exec cp -n {} prebuilt/filament-arm64/include/stb/ \;
 
       - name: Fetch SDL3 (${{ env.SDL3_VERSION }})
         run: |
