@@ -1,4 +1,8 @@
 cmake_minimum_required(VERSION 3.22)
+
+# Disable C++20 module dependency scanning (fixes clang-scan-deps error with Android NDK)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF CACHE BOOL "" FORCE)
+
 project(My3DEngine LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -29,36 +33,8 @@ target_include_directories(main PRIVATE
     "${FILAMENT_PREBUILT_DIR}/include/stb"
 )
 
-# Link Filament static libraries safely in a linker group
-set(FILAMENT_LIB_DIR "${FILAMENT_PREBUILT_DIR}/lib/arm64-v8a")
-set(FILAMENT_LIB_NAMES
-    filagui
-    filagui_resources
-    imgui
-    filament
-    shaders
-    backend
-    bluegl
-    filabridge
-    filaflat
-    utils
-    geometry
-    camutils
-    ibl
-    ktxreader
-    image
-    smol-v
-    uberarchive
-    zstd
-)
-
-set(FILAMENT_LIBS "")
-foreach(libname ${FILAMENT_LIB_NAMES})
-    set(libpath "${FILAMENT_LIB_DIR}/lib${libname}.a")
-    if(EXISTS "${libpath}")
-        list(APPEND FILAMENT_LIBS "${libpath}")
-    endif()
-endforeach()
+# Auto-link all collected Filament static libraries inside a linker group
+file(GLOB FILAMENT_LIBS "${FILAMENT_PREBUILT_DIR}/lib/arm64-v8a/*.a")
 
 target_link_libraries(main PRIVATE
     SDL3::SDL3
@@ -69,5 +45,7 @@ target_link_libraries(main PRIVATE
     log
     GLESv3
     EGL
+    dl
+    m
     z
 )
