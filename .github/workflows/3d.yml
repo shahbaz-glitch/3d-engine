@@ -63,7 +63,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: prebuilt/filament-arm64
-          key: filament-arm64-${{ steps.filament_meta.outputs.tag }}-ndk-${{ env.NDK_VERSION }}-gles32-v2
+          key: filament-arm64-${{ steps.filament_meta.outputs.tag }}-ndk-${{ env.NDK_VERSION }}-gles32-v3
 
       - name: Build Filament (arm64-v8a, OpenGL ES 3.2 + filagui)
         if: steps.cache-filament.outputs.cache-hit != 'true'
@@ -71,16 +71,15 @@ jobs:
           git clone --depth 1 --branch "${{ steps.filament_meta.outputs.tag }}" \
             https://github.com/google/filament.git third_party/filament
 
-          # 1. Host tools (matc, resgen, uberz)
+          # 1. Host tools (matc, resgen, cmgen, uberz)
           cmake -S third_party/filament -B third_party/filament/out/cmake-release -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DFILAMENT_SKIP_SAMPLES=ON \
             -DFILAMENT_SKIP_SDL2=ON \
-            -DFILAMENT_ENABLE_JAVA=OFF \
             -DFILAMENT_SUPPORTS_VULKAN=OFF
-          cmake --build third_party/filament/out/cmake-release --target matc resgen uberz -j$(nproc)
+          cmake --build third_party/filament/out/cmake-release --target matc resgen cmgen uberz -j$(nproc)
 
           # Auto-detect where Filament generated ImportExecutables-Release.cmake
           IMPORT_FILE=$(find third_party/filament -name "ImportExecutables-Release.cmake" | head -n 1)
@@ -102,7 +101,6 @@ jobs:
             -DIMPORT_EXECUTABLES_DIR="$IMPORT_DIR" \
             -DFILAMENT_SKIP_SAMPLES=ON \
             -DFILAMENT_SKIP_SDL2=ON \
-            -DFILAMENT_ENABLE_JAVA=OFF \
             -DFILAMENT_SUPPORTS_VULKAN=OFF \
             -DCMAKE_INSTALL_PREFIX="$(pwd)/prebuilt/filament-arm64"
 
