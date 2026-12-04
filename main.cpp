@@ -1,360 +1,334 @@
-name: Build 3D Engine APK
+#define SDL_MAIN_USE_CALLBACKS 1
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
 
-on:
-  push:
-    branches: [ main ]
-  workflow_dispatch:
+#include <android/native_window.h>
+#include <dlfcn.h>
 
-env:
-  COMPILE_SDK: "36"
-  TARGET_SDK: "36"
-  MIN_SDK: "26"
-  BUILD_TOOLS: "36.1.0"
-  AGP_VERSION: "9.4.0"
-  GRADLE_VERSION: "9.8.2"
-  NDK_VERSION: "30.0.16248370"
-  SDL3_VERSION: "3.4.18"
+#include <filagui/ImGuiHelper.h>
+#include <filament/Camera.h>
+#include <filament/ColorGrading.h>
+#include <filament/Engine.h>
+#include <filament/IndirectLight.h>
+#include <filament/Renderer.h>
+#include <filament/Scene.h>
+#include <filament/Skybox.h>
+#include <filament/SwapChain.h>
+#include <filament/ToneMapper.h>
+#include <filament/View.h>
+#include <filament/Viewport.h>
+#include <utils/EntityManager.h>
+#include <utils/Path.h>
 
-jobs:
-  build-apk:
-    runs-on: ubuntu-latest
+#include "api.h"
 
-    steps:
-      - name: Checkout Repo
-        uses: actions/checkout@v5
+constexpr float TARGET_FPS = 120.0f;
+constexpr Uint64 TARGET_FRAME_NS = static_cast<Uint64>(1'000'000'000.0 / TARGET_FPS);
 
-      - name: Verify Repo Files
-        run: |
-          echo "=== Repo Root Files ==="
-          ls -la
-          if [ ! -f "CMakeLists.txt" ]; then
-            FOUND_CMAKE=$(find . -maxdepth 1 -iname "cmakelists.txt" | head -n 1)
-            if [ -n "$FOUND_CMAKE" ]; then
-              echo "Renaming $FOUND_CMAKE -> CMakeLists.txt"
-              mv "$FOUND_CMAKE" CMakeLists.txt
-            else
-              echo "ERROR: CMakeLists.txt repo ke root mein nahi mili!"
-              find . -maxdepth 3 -not -path './.git*'
-              exit 1
-            fi
-          fi
-          if [ ! -f "main.cpp" ]; then
-            echo "ERROR: main.cpp repo ke root mein nahi mili!"
-            find . -maxdepth 3 -not -path './.git*'
-            exit 1
-          fi
+struct AppState {
+    SDL_Window* window = nullptr;
+    filament::SwapChain* swapChain = nullptr;
+    filament::Renderer* renderer = nullptr;
+    filament::View* uiView = nullptr;
+    filament::ColorGrading* colorGrading = nullptr;
+    filagui::ImGuiHelper* imgui = nullptr;
+    utils::Entity cameraEntity;
 
-      - name: Setup JDK 21
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "21"
+    EngineContext ctx{};
+    bool paused = false;
+    bool clearHoverAfterFrame = false;
+    Uint64 lastFrameNs = 0;
+    Uint64 fpsWindowStartNs = 0;
+    uint32_t fpsFrameCount = 0;
+    float uiScale = 2.5f;
+};
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v5
-        with:
-          gradle-version: ${{ env.GRADLE_VERSION }}
+static void* getAndroidNativeWindow(SDL_Window* window) {
+    SDL_PropertiesID props = SDL_GetWindowProperties(window);
+    return SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
+}
 
-      - name: Install Android SDK, Build Tools & NDK
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build clang libc++-dev libc++abi-dev
+// Safe on minSdk 26; syncs Android 11+ (API 30+) display cleanly to 120Hz
+static void setNativeWindowFrameRate(void* nativeWindow, float hz) {
+    if (!nativeWindow) return;
+    using SetFrameRateFn = int32_t (*)(ANativeWindow*, float, int8_t);
+    static auto fn = reinterpret_cast<SetFrameRateFn>(
+        dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate"));
+    if (fn) {
+        fn(static_cast<ANativeWindow*>(nativeWindow), hz, 0);
+    }
+}
 
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
-            "platforms;android-${COMPILE_SDK}" \
-            "build-tools;${BUILD_TOOLS}" \
-            "cmake;3.31.6"
+static void updateViewport(AppState* app, int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    app->ctx.width = w;
+    app->ctx.height = h;
 
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --channel=3 "ndk;${NDK_VERSION}" || \
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;${NDK_VERSION}"
+    app->ctx.view->setViewport({0, 0, static_cast<uint32_t>(w), static_cast<uint32_t>(h)});
+    app->uiView->setViewport({0, 0, static_cast<uint32_t>(w), static_cast<uint32_t>(h)});
 
-          echo "NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> $GITHUB_ENV
+    double aspect = static_cast<double>(w) / static_cast<double>(h);
+    app->ctx.camera->setProjection(45.0, aspect, 0.1, 200.0, filament::Camera::Fov::VERTICAL);
 
-      - name: Resolve Latest Filament Release Tag
-        id: filament_meta
-        run: |
-          TAG=$(curl -s https://api.github.com/repos/google/filament/releases/latest | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-          echo "tag=${TAG:-main}" >> $GITHUB_OUTPUT
-          echo "Using Filament: ${TAG:-main}"
+    if (app->imgui) {
+        int logicalW = static_cast<int>(w / app->uiScale);
+        int logicalH = static_cast<int>(h / app->uiScale);
+        app->imgui->setDisplaySize(logicalW, logicalH, app->uiScale, app->uiScale);
+    }
+}
 
-      - name: Restore Filament Cache (arm64-v8a + gltfio + iblprefilter)
-        id: cache-filament
-        uses: actions/cache/restore@v5
-        with:
-          path: prebuilt/filament-arm64
-          key: filament-arm64-${{ steps.filament_meta.outputs.tag }}-ndk-${{ env.NDK_VERSION }}-gles32-full-v6
+SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[]) {
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
 
-      - name: Build Filament (arm64-v8a, OpenGL ES 3.2 + filagui + gltfio + iblprefilter)
-        if: steps.cache-filament.outputs.cache-hit != 'true'
-        run: |
-          git clone --depth 1 --branch "${{ steps.filament_meta.outputs.tag }}" \
-            https://github.com/google/filament.git third_party/filament
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
+        SDL_Log("SDL_Init failed: %s", SDL_GetError());
+        return SDL_APP_FAILURE;
+    }
 
-          # 1. Host tools (matc, resgen, cmgen, uberz)
-          cmake -S third_party/filament -B third_party/filament/out/cmake-release -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=clang \
-            -DCMAKE_CXX_COMPILER=clang++ \
-            -DFILAMENT_SKIP_SAMPLES=ON \
-            -DFILAMENT_SKIP_SDL2=ON \
-            -DFILAMENT_SUPPORTS_VULKAN=OFF
-          cmake --build third_party/filament/out/cmake-release --target matc resgen cmgen uberz -j$(nproc)
+    auto* app = new AppState();
+    *appstate = app;
 
-          # Auto-detect ImportExecutables-Release.cmake
-          IMPORT_FILE=$(find third_party/filament -name "ImportExecutables-Release.cmake" | head -n 1)
-          if [ -z "$IMPORT_FILE" ]; then
-            echo "ERROR: ImportExecutables-Release.cmake not found!"
-            exit 1
-          fi
-          IMPORT_DIR=$(dirname "${IMPORT_FILE#third_party/filament/}")
-          echo "Found ImportExecutables: $IMPORT_FILE -> IMPORT_EXECUTABLES_DIR=$IMPORT_DIR"
+    // No SDL_WINDOW_OPENGL flag: Filament owns OpenGL ES 3.2 context directly
+    app->window = SDL_CreateWindow("My 3D Engine", 0, 0, SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE);
+    if (!app->window) {
+        SDL_Log("SDL_CreateWindow failed: %s", SDL_GetError());
+        return SDL_APP_FAILURE;
+    }
 
-          # 2. Android arm64-v8a static libraries (core + UI + 3D models + GPU HDRI reflections)
-          cmake -S third_party/filament -B build-filament-android -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-${MIN_SDK} \
-            -DANDROID_STL=c++_shared \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-            -DIMPORT_EXECUTABLES_DIR="$IMPORT_DIR" \
-            -DFILAMENT_SKIP_SAMPLES=ON \
-            -DFILAMENT_SKIP_SDL2=ON \
-            -DFILAMENT_SUPPORTS_VULKAN=OFF
+    void* nativeWindow = getAndroidNativeWindow(app->window);
+    if (!nativeWindow) {
+        SDL_Log("Failed to acquire ANativeWindow from SDL3");
+        return SDL_APP_FAILURE;
+    }
 
-          TARGETS="filament backend filagui imgui ibl ktxreader image camutils gltfio_core"
-          for opt in filament-iblprefilter uberarchive; do
-            if ninja -C build-filament-android -t query "$opt" >/dev/null 2>&1; then
-              TARGETS="$TARGETS $opt"
-            fi
-          done
-          echo "Building Filament targets: $TARGETS"
-          cmake --build build-filament-android --target $TARGETS -j$(nproc)
+    setNativeWindowFrameRate(nativeWindow, TARGET_FPS);
 
-          # 3. Collect built .a archives and all headers cleanly
-          mkdir -p prebuilt/filament-arm64/lib/arm64-v8a
-          mkdir -p prebuilt/filament-arm64/include/imgui
-          mkdir -p prebuilt/filament-arm64/include/stb
+    // Start Filament on OpenGL ES 3.2 backend
+    app->ctx.engine = filament::Engine::create(filament::Engine::Backend::OPENGL);
+    app->swapChain = app->ctx.engine->createSwapChain(nativeWindow);
+    app->renderer = app->ctx.engine->createRenderer();
+    app->ctx.scene = app->ctx.engine->createScene();
+    app->ctx.view = app->ctx.engine->createView();
+    app->uiView = app->ctx.engine->createView();
 
-          find build-filament-android -name "*.a" -exec cp -n {} prebuilt/filament-arm64/lib/arm64-v8a/ \;
+    // Production VSync & Frame Pacing (120 FPS target)
+    filament::Renderer::DisplayInfo displayInfo{};
+    displayInfo.refreshRate = TARGET_FPS;
+    app->renderer->setDisplayInfo(displayInfo);
 
-          cp -r third_party/filament/filament/include/. prebuilt/filament-arm64/include/
-          cp -r third_party/filament/filament/backend/include/. prebuilt/filament-arm64/include/
-          for lib_inc in third_party/filament/libs/*/include; do
-            [ -d "$lib_inc" ] && cp -r "$lib_inc/." prebuilt/filament-arm64/include/
-          done
-          find third_party/filament/third_party/imgui -maxdepth 2 -name "*.h" -exec cp -n {} prebuilt/filament-arm64/include/imgui/ \;
-          find third_party/filament/third_party/stb -maxdepth 2 -name "*.h" -exec cp -n {} prebuilt/filament-arm64/include/stb/ \;
+    filament::Renderer::FrameRateOptions frameOpts{};
+    frameOpts.interval = 1;
+    frameOpts.headRoomRatio = 0.0f;
+    frameOpts.scaleRate = 0.125f;
+    frameOpts.history = 15;
+    app->renderer->setFrameRateOptions(frameOpts);
 
-          # 4. Verify PlatformEGL symbols exist in libbackend.a; compile fallback if CMake skipped it
-          python3 - << 'PYEOF'
-          import glob, json, os, shlex, subprocess, sys
+    // Dynamic Resolution (keeps 120 FPS smooth under heavy 3D load)
+    filament::View::DynamicResolutionOptions dynRes{};
+    dynRes.enabled = true;
+    dynRes.minScale = {0.65f, 0.65f};
+    dynRes.maxScale = {1.0f, 1.0f};
+    dynRes.quality = filament::View::QualityLevel::HIGH;
+    app->ctx.view->setDynamicResolutionOptions(dynRes);
 
-          ndk = os.environ["NDK_HOME"]
-          llvm_nm = os.path.join(ndk, "toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm")
-          llvm_ar = os.path.join(ndk, "toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar")
-          lib_dir = "prebuilt/filament-arm64/lib/arm64-v8a"
-          libs = sorted(glob.glob(os.path.join(lib_dir, "*.a")))
+    // Filmic ACES Tone Mapping + FXAA + Temporal Dithering
+    filament::ACESToneMapper toneMapper;
+    app->colorGrading = filament::ColorGrading::Builder()
+                            .toneMapper(&toneMapper)
+                            .build(*app->ctx.engine);
+    app->ctx.view->setColorGrading(app->colorGrading);
+    app->ctx.view->setPostProcessingEnabled(true);
+    app->ctx.view->setAntiAliasing(filament::View::AntiAliasing::FXAA);
+    app->ctx.view->setDithering(filament::View::Dithering::TEMPORAL);
 
-          nm_out = subprocess.run(
-              [llvm_nm, "--defined-only", "-C", *libs],
-              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
-          ).stdout
+    app->cameraEntity = utils::EntityManager::get().create();
+    app->ctx.camera = app->ctx.engine->createCamera(app->cameraEntity);
+    app->ctx.camera->lookAt({0.0, 1.5, 4.0}, {0.0, 0.0, 0.0}, {0.0, 1.0, 0.0});
 
-          if "PlatformEGL::Config::Config" in nm_out:
-              print("VERIFIED: PlatformEGL symbols present in Filament archives.")
-              sys.exit(0)
+    app->ctx.view->setScene(app->ctx.scene);
+    app->ctx.view->setCamera(app->ctx.camera);
 
-          print("WARNING: PlatformEGL symbols missing — compiling PlatformEGL.cpp fallback...")
-          with open("build-filament-android/compile_commands.json") as f:
-              cmds = json.load(f)
+    // Default solid skybox until Step 2 HDRI Skybox loads
+    app->ctx.skybox = filament::Skybox::Builder()
+                          .color({0.07f, 0.13f, 0.22f, 1.0f})
+                          .build(*app->ctx.engine);
+    app->ctx.scene->setSkybox(app->ctx.skybox);
 
-          entry = next((c for c in cmds if c["file"].endswith("PlatformEGLAndroid.cpp")), None)
-          if not entry:
-              print("ERROR: PlatformEGLAndroid.cpp not found in compile_commands.json")
-              sys.exit(1)
+    // Transparent UI View for crisp full-res ImGui overlay
+    app->uiView->setPostProcessingEnabled(false);
+    app->uiView->setShadowingEnabled(false);
+    app->uiView->setBlendMode(filament::View::BlendMode::TRANSLUCENT);
 
-          src = entry["file"]
-          egl_src = os.path.join(os.path.dirname(src), "PlatformEGL.cpp")
-          if not os.path.exists(egl_src):
-              print(f"ERROR: {egl_src} not found")
-              sys.exit(1)
+    app->imgui = new filagui::ImGuiHelper(app->ctx.engine, app->uiView, utils::Path(""));
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::StyleColorsDark();
+    ImGui::GetStyle().WindowRounding = 8.0f;
+    ImGui::GetStyle().FrameRounding = 6.0f;
 
-          obj_out = os.path.abspath("build-filament-android/PlatformEGL_fix.cpp.o")
-          args = shlex.split(entry["command"])
-          new_args = []
-          i = 0
-          while i < len(args):
-              if args[i] == "-o" and i + 1 < len(args):
-                  new_args.extend(["-o", obj_out])
-                  i += 2
-              elif args[i] == src or args[i].endswith("PlatformEGLAndroid.cpp"):
-                  new_args.append(egl_src)
-                  i += 1
-              else:
-                  new_args.append(args[i])
-                  i += 1
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(app->window, &w, &h);
+    updateViewport(app, w, h);
 
-          subprocess.run(new_args, cwd=entry["directory"], check=True)
-          subprocess.run([llvm_ar, "rcs", os.path.join(lib_dir, "libbackend.a"), obj_out], check=True)
-          print("FIXED: PlatformEGL.cpp compiled and archived into libbackend.a.")
-          PYEOF
+    // Initialize all registered actions from action/ folder
+    for (IAction* action : ActionRegistry::all()) {
+        action->onInit(app->ctx);
+    }
 
-          ls -lh prebuilt/filament-arm64/lib/arm64-v8a/
+    Uint64 now = SDL_GetTicksNS();
+    app->lastFrameNs = now;
+    app->fpsWindowStartNs = now;
+    return SDL_APP_CONTINUE;
+}
 
-      - name: Save Filament Cache
-        if: steps.cache-filament.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: prebuilt/filament-arm64
-          key: filament-arm64-${{ steps.filament_meta.outputs.tag }}-ndk-${{ env.NDK_VERSION }}-gles32-full-v6
+SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event) {
+    auto* app = static_cast<AppState*>(appstate);
+    ImGuiIO& io = ImGui::GetIO();
 
-      - name: Fetch SDL3 (${{ env.SDL3_VERSION }})
-        run: |
-          if ! git clone --depth 1 --branch "release-${SDL3_VERSION}" \
-            https://github.com/libsdl-org/SDL.git third_party/SDL; then
-            echo "Tag release-${SDL3_VERSION} not found, falling back to latest release-3.* tag..."
-            LATEST_SDL3=$(git ls-remote --tags --refs https://github.com/libsdl-org/SDL.git "refs/tags/release-3.*" | awk -F/ '{print $NF}' | sort -V | tail -n 1)
-            echo "Using SDL3 tag: ${LATEST_SDL3}"
-            git clone --depth 1 --branch "${LATEST_SDL3}" https://github.com/libsdl-org/SDL.git third_party/SDL
-          fi
+    switch (event->type) {
+        case SDL_EVENT_QUIT:
+            return SDL_APP_SUCCESS;
 
-      - name: Generate Android Gradle Project
-        run: |
-          mkdir -p app/src/main/java/com/myengine
+        case SDL_EVENT_WILL_ENTER_BACKGROUND:
+            app->paused = true;
+            if (app->swapChain) {
+                app->ctx.engine->destroy(app->swapChain);
+                app->swapChain = nullptr;
+            }
+            break;
 
-          # Copy SDL3 official Android Java glue classes
-          cp -r third_party/SDL/android-project/app/src/main/java/org app/src/main/java/
+        case SDL_EVENT_DID_ENTER_FOREGROUND:
+            if (void* nw = getAndroidNativeWindow(app->window)) {
+                setNativeWindowFrameRate(nw, TARGET_FPS);
+                app->swapChain = app->ctx.engine->createSwapChain(nw);
+                int w = 0, h = 0;
+                SDL_GetWindowSizeInPixels(app->window, &w, &h);
+                updateViewport(app, w, h);
+                app->lastFrameNs = SDL_GetTicksNS();
+                app->fpsWindowStartNs = app->lastFrameNs;
+                app->fpsFrameCount = 0;
+                app->paused = false;
+            }
+            break;
 
-          # settings.gradle.kts
-          cat << 'EOF' > settings.gradle.kts
-          pluginManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-                  gradlePluginPortal()
-              }
-          }
-          dependencyResolutionManagement {
-              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-          }
-          rootProject.name = "My3DEngine"
-          include(":app")
-          EOF
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        case SDL_EVENT_WINDOW_RESIZED: {
+            int w = 0, h = 0;
+            SDL_GetWindowSizeInPixels(app->window, &w, &h);
+            updateViewport(app, w, h);
+            break;
+        }
 
-          # Root build.gradle.kts
-          cat << EOF > build.gradle.kts
-          plugins {
-              id("com.android.application") version "${AGP_VERSION}" apply false
-          }
-          EOF
+        case SDL_EVENT_FINGER_DOWN:
+            app->clearHoverAfterFrame = false;
+            io.AddMousePosEvent(event->tfinger.x * io.DisplaySize.x,
+                                event->tfinger.y * io.DisplaySize.y);
+            io.AddMouseButtonEvent(0, true);
+            break;
 
-          # gradle.properties
-          cat << 'EOF' > gradle.properties
-          org.gradle.jvmargs=-Xmx4g
-          android.useAndroidX=true
-          EOF
+        case SDL_EVENT_FINGER_UP:
+            io.AddMousePosEvent(event->tfinger.x * io.DisplaySize.x,
+                                event->tfinger.y * io.DisplaySize.y);
+            io.AddMouseButtonEvent(0, false);
+            app->clearHoverAfterFrame = true;
+            break;
 
-          # app/build.gradle.kts
-          cat << EOF > app/build.gradle.kts
-          plugins {
-              id("com.android.application")
-          }
+        case SDL_EVENT_FINGER_MOTION:
+            io.AddMousePosEvent(event->tfinger.x * io.DisplaySize.x,
+                                event->tfinger.y * io.DisplaySize.y);
+            break;
 
-          android {
-              namespace = "com.myengine"
-              compileSdk = ${COMPILE_SDK}
-              buildToolsVersion = "${BUILD_TOOLS}"
-              ndkVersion = "${NDK_VERSION}"
+        default:
+            break;
+    }
 
-              defaultConfig {
-                  applicationId = "com.myengine"
-                  minSdk = ${MIN_SDK}
-                  targetSdk = ${TARGET_SDK}
-                  versionCode = 1
-                  versionName = "1.0-step1"
+    app->ctx.uiWantsTouch = io.WantCaptureMouse;
+    for (IAction* action : ActionRegistry::all()) {
+        action->onEvent(app->ctx, *event);
+    }
 
-                  ndk {
-                      abiFilters += "arm64-v8a"
-                  }
+    return SDL_APP_CONTINUE;
+}
 
-                  externalNativeBuild {
-                      cmake {
-                          cppFlags += "-std=c++20"
-                          arguments += listOf(
-                              "-DANDROID_STL=c++_shared",
-                              "-DFILAMENT_PREBUILT_DIR=\${rootDir}/prebuilt/filament-arm64",
-                              "-DSDL3_SRC_DIR=\${rootDir}/third_party/SDL"
-                          )
-                      }
-                  }
-              }
+SDL_AppResult SDL_AppIterate(void* appstate) {
+    auto* app = static_cast<AppState*>(appstate);
+    if (app->paused || !app->swapChain) {
+        SDL_Delay(16);
+        return SDL_APP_CONTINUE;
+    }
 
-              externalNativeBuild {
-                  cmake {
-                      path = file("../CMakeLists.txt")
-                      version = "3.31.6"
-                  }
-              }
+    Uint64 frameStartNs = SDL_GetTicksNS();
+    float dt = static_cast<float>(frameStartNs - app->lastFrameNs) / 1e9f;
+    if (dt <= 0.0f || dt > 0.25f) dt = 1.0f / TARGET_FPS;
+    app->lastFrameNs = frameStartNs;
 
-              buildTypes {
-                  debug {
-                      isDebuggable = true
-                  }
-              }
-          }
-          EOF
+    app->ctx.uiWantsTouch = ImGui::GetIO().WantCaptureMouse;
+    for (IAction* action : ActionRegistry::all()) {
+        action->onUpdate(app->ctx, dt);
+    }
 
-          # AndroidManifest.xml (OpenGL ES 3.2 required)
-          cat << 'EOF' > app/src/main/AndroidManifest.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <uses-feature android:glEsVersion="0x00030002" android:required="true" />
-              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    app->imgui->render(dt, [app](filament::Engine*, filament::View*) {
+        for (IAction* action : ActionRegistry::all()) {
+            action->onGui(app->ctx);
+        }
+    });
 
-              <application
-                  android:label="My 3D Engine"
-                  android:hardwareAccelerated="true"
-                  android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
-                  <activity
-                      android:name=".MainActivity"
-                      android:exported="true"
-                      android:alwaysRetainTaskState="true"
-                      android:launchMode="singleInstance"
-                      android:configChanges="layoutDirection|locale|fontScale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN" />
-                          <category android:name="android.intent.category.LAUNCHER" />
-                      </intent-filter>
-                  </activity>
-              </application>
-          </manifest>
-          EOF
+    // Clear touch hover cleanly after click has been processed
+    if (app->clearHoverAfterFrame) {
+        ImGui::GetIO().AddMousePosEvent(-10000.0f, -10000.0f);
+        app->clearHoverAfterFrame = false;
+    }
 
-          # MainActivity.java (SDL3 bridge)
-          cat << 'EOF' > app/src/main/java/com/myengine/MainActivity.java
-          package com.myengine;
+    if (app->renderer->beginFrame(app->swapChain)) {
+        app->renderer->render(app->ctx.view);
+        app->renderer->render(app->uiView);
+        app->renderer->endFrame();
 
-          import org.libsdl.app.SDLActivity;
+        // Update real rendered FPS every 0.25s for clean readout
+        app->fpsFrameCount++;
+        Uint64 now = SDL_GetTicksNS();
+        Uint64 windowNs = now - app->fpsWindowStartNs;
+        if (windowNs >= 250'000'000ULL) {
+            app->ctx.fps = static_cast<float>(app->fpsFrameCount) * 1e9f / static_cast<float>(windowNs);
+            app->fpsFrameCount = 0;
+            app->fpsWindowStartNs = now;
+        }
+    } else {
+        SDL_Delay(1);
+    }
 
-          public class MainActivity extends SDLActivity {
-              @Override
-              protected String[] getLibraries() {
-                  return new String[] { "c++_shared", "SDL3", "main" };
-              }
-          }
-          EOF
+    // Pace CPU loop cleanly to TARGET_FPS (120 FPS)
+    Uint64 elapsedNs = SDL_GetTicksNS() - frameStartNs;
+    if (elapsedNs < TARGET_FRAME_NS) {
+        SDL_DelayNS(TARGET_FRAME_NS - elapsedNs);
+    }
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --console=plain
+    return SDL_APP_CONTINUE;
+}
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v5
-        with:
-          name: My3DEngine-arm64-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+void SDL_AppQuit(void* appstate, SDL_AppResult result) {
+    auto* app = static_cast<AppState*>(appstate);
+    if (!app) return;
+
+    for (IAction* action : ActionRegistry::all()) {
+        action->onShutdown(app->ctx);
+    }
+
+    delete app->imgui;
+    if (app->ctx.engine) {
+        if (app->ctx.indirectLight) app->ctx.engine->destroy(app->ctx.indirectLight);
+        if (app->ctx.skybox) app->ctx.engine->destroy(app->ctx.skybox);
+        if (app->colorGrading) app->ctx.engine->destroy(app->colorGrading);
+        app->ctx.engine->destroyCameraComponent(app->cameraEntity);
+        utils::EntityManager::get().destroy(app->cameraEntity);
+        app->ctx.engine->destroy(app->uiView);
+        app->ctx.engine->destroy(app->ctx.view);
+        app->ctx.engine->destroy(app->ctx.scene);
+        app->ctx.engine->destroy(app->renderer);
+        if (app->swapChain) app->ctx.engine->destroy(app->swapChain);
+        filament::Engine::destroy(&app->ctx.engine);
+    }
+
+    if (app->window) SDL_DestroyWindow(app->window);
+    delete app;
+    SDL_Quit();
+}
