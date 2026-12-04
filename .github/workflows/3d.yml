@@ -71,7 +71,7 @@ jobs:
           git clone --depth 1 --branch "${{ steps.filament_meta.outputs.tag }}" \
             https://github.com/google/filament.git third_party/filament
 
-          # 1. Host tools (inside third_party/filament/out/cmake-release)
+          # 1. Host tools (matc, resgen, uberz)
           cmake -S third_party/filament -B third_party/filament/out/cmake-release -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang \
@@ -82,8 +82,15 @@ jobs:
             -DFILAMENT_SUPPORTS_VULKAN=OFF
           cmake --build third_party/filament/out/cmake-release --target matc resgen uberz -j$(nproc)
 
-          # Verify ImportExecutables exists before Android configure
-          ls -l third_party/filament/out/cmake-release/ImportExecutables-Release.cmake
+          # Auto-detect where Filament generated ImportExecutables-Release.cmake
+          IMPORT_FILE=$(find third_party/filament -name "ImportExecutables-Release.cmake" | head -n 1)
+          if [ -z "$IMPORT_FILE" ]; then
+            echo "ERROR: ImportExecutables-Release.cmake not found!"
+            find third_party/filament/out -maxdepth 3 -name "*.cmake" || true
+            exit 1
+          fi
+          IMPORT_DIR=$(dirname "${IMPORT_FILE#third_party/filament/}")
+          echo "Found ImportExecutables: $IMPORT_FILE -> IMPORT_EXECUTABLES_DIR=$IMPORT_DIR"
 
           # 2. Android arm64-v8a static libraries
           cmake -S third_party/filament -B build-filament-android -G Ninja \
@@ -92,7 +99,7 @@ jobs:
             -DANDROID_PLATFORM=android-${MIN_SDK} \
             -DANDROID_STL=c++_shared \
             -DCMAKE_BUILD_TYPE=Release \
-            -DIMPORT_EXECUTABLES_DIR=out/cmake-release \
+            -DIMPORT_EXECUTABLES_DIR="$IMPORT_DIR" \
             -DFILAMENT_SKIP_SAMPLES=ON \
             -DFILAMENT_SKIP_SDL2=ON \
             -DFILAMENT_ENABLE_JAVA=OFF \
