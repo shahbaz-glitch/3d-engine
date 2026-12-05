@@ -48,7 +48,7 @@ struct AppState {
     float uiScale = 2.5f;
 };
 
-// Always grab the fresh, live Android Surface after startup or Activity resume
+// Always acquire the live Android Surface after startup or Activity resume
 static ANativeWindow* acquireFreshNativeWindow(SDL_Window* window) {
     if (auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv())) {
         if (auto activity = static_cast<jobject>(SDL_GetAndroidActivity())) {
@@ -107,8 +107,11 @@ static void updateViewport(AppState* app, int w, int h) {
     app->ctx.view->setViewport({0, 0, static_cast<uint32_t>(w), static_cast<uint32_t>(h)});
     app->uiView->setViewport({0, 0, static_cast<uint32_t>(w), static_cast<uint32_t>(h)});
 
+    // Natural wide FOV for both portrait (horizontal) and landscape (vertical)
     double aspect = static_cast<double>(w) / static_cast<double>(h);
-    app->ctx.camera->setProjection(45.0, aspect, 0.1, 200.0, filament::Camera::Fov::VERTICAL);
+    auto fovDir = (h > w) ? filament::Camera::Fov::HORIZONTAL
+                          : filament::Camera::Fov::VERTICAL;
+    app->ctx.camera->setProjection(52.0, aspect, 0.1, 500.0, fovDir);
 
     if (app->imgui) {
         int logicalW = static_cast<int>(w / app->uiScale);
