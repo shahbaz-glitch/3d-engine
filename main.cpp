@@ -1,9 +1,12 @@
 #define SDL_MAIN_USE_CALLBACKS 1
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+#include <SDL3/SDL_system.h>
 
 #include <android/native_window.h>
+#include <android/native_window_jni.h>
 #include <dlfcn.h>
+#include <jni.h>
 
 #include <filagui/ImGuiHelper.h>
 #include <filament/Camera.h>
@@ -27,6 +30,7 @@ constexpr Uint64 TARGET_FRAME_NS = static_cast<Uint64>(1'000'000'000.0 / TARGET_
 
 struct AppState {
     SDL_Window* window = nullptr;
+    ANativeWindow* nativeWindow = nullptr;
     filament::SwapChain* swapChain = nullptr;
     filament::Renderer* renderer = nullptr;
     filament::View* uiView = nullptr;
@@ -36,6 +40,7 @@ struct AppState {
 
     EngineContext ctx{};
     bool paused = false;
+    bool needSwapChainRebuild = false;
     bool clearHoverAfterFrame = false;
     Uint64 lastFrameNs = 0;
     Uint64 fpsWindowStartNs = 0;
@@ -43,19 +48,54 @@ struct AppState {
     float uiScale = 2.5f;
 };
 
-static void* getAndroidNativeWindow(SDL_Window* window) {
+// Always grab the fresh, live Android Surface after startup or Activity resume
+static ANativeWindow* acquireFreshNativeWindow(SDL_Window* window) {
+    if (auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv())) {
+        if (auto activity = static_cast<jobject>(SDL_GetAndroidActivity())) {
+            jclass cls = env->GetObjectClass(activity);
+            jmethodID mid = env->GetStaticMethodID(cls, "getNativeSurface", "()Landroid/view/Surface;");
+            ANativeWindow* nw = nullptr;
+            if (mid) {
+                jobject surface = env->CallStaticObjectMethod(cls, mid);
+                if (surface) {
+                    nw = ANativeWindow_fromSurface(env, surface);
+                    env->DeleteLocalRef(surface);
+                }
+            }
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteLocalRef(cls);
+            env->DeleteLocalRef(activity);
+            if (nw) return nw;
+        }
+    }
+
     SDL_PropertiesID props = SDL_GetWindowProperties(window);
-    return SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
+    auto* nw = static_cast<ANativeWindow*>(
+        SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+    if (nw) ANativeWindow_acquire(nw);
+    return nw;
+}
+
+static void releaseSwapChainSafely(AppState* app) {
+    if (app->swapChain && app->ctx.engine) {
+        app->ctx.engine->destroy(app->swapChain);
+        app->ctx.engine->flushAndWait();
+        app->swapChain = nullptr;
+    }
+    if (app->nativeWindow) {
+        ANativeWindow_release(app->nativeWindow);
+        app->nativeWindow = nullptr;
+    }
 }
 
 // Safe on minSdk 26; syncs Android 11+ (API 30+) display cleanly to 120Hz
-static void setNativeWindowFrameRate(void* nativeWindow, float hz) {
+static void setNativeWindowFrameRate(ANativeWindow* nativeWindow, float hz) {
     if (!nativeWindow) return;
     using SetFrameRateFn = int32_t (*)(ANativeWindow*, float, int8_t);
     static auto fn = reinterpret_cast<SetFrameRateFn>(
         dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate"));
     if (fn) {
-        fn(static_cast<ANativeWindow*>(nativeWindow), hz, 0);
+        fn(nativeWindow, hz, 0);
     }
 }
 
@@ -88,30 +128,27 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[]) {
     auto* app = new AppState();
     *appstate = app;
 
-    // No SDL_WINDOW_OPENGL flag: Filament owns OpenGL ES 3.2 context directly
     app->window = SDL_CreateWindow("My 3D Engine", 0, 0, SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE);
     if (!app->window) {
         SDL_Log("SDL_CreateWindow failed: %s", SDL_GetError());
         return SDL_APP_FAILURE;
     }
 
-    void* nativeWindow = getAndroidNativeWindow(app->window);
-    if (!nativeWindow) {
-        SDL_Log("Failed to acquire ANativeWindow from SDL3");
+    app->nativeWindow = acquireFreshNativeWindow(app->window);
+    if (!app->nativeWindow) {
+        SDL_Log("Failed to acquire ANativeWindow");
         return SDL_APP_FAILURE;
     }
 
-    setNativeWindowFrameRate(nativeWindow, TARGET_FPS);
+    setNativeWindowFrameRate(app->nativeWindow, TARGET_FPS);
 
-    // Start Filament on OpenGL ES 3.2 backend
     app->ctx.engine = filament::Engine::create(filament::Engine::Backend::OPENGL);
-    app->swapChain = app->ctx.engine->createSwapChain(nativeWindow);
+    app->swapChain = app->ctx.engine->createSwapChain(app->nativeWindow);
     app->renderer = app->ctx.engine->createRenderer();
     app->ctx.scene = app->ctx.engine->createScene();
     app->ctx.view = app->ctx.engine->createView();
     app->uiView = app->ctx.engine->createView();
 
-    // Production VSync & Frame Pacing (120 FPS target)
     filament::Renderer::DisplayInfo displayInfo{};
     displayInfo.refreshRate = TARGET_FPS;
     app->renderer->setDisplayInfo(displayInfo);
@@ -123,7 +160,6 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[]) {
     frameOpts.history = 15;
     app->renderer->setFrameRateOptions(frameOpts);
 
-    // Dynamic Resolution (keeps 120 FPS smooth under heavy 3D load)
     filament::View::DynamicResolutionOptions dynRes{};
     dynRes.enabled = true;
     dynRes.minScale = {0.65f, 0.65f};
@@ -131,7 +167,6 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[]) {
     dynRes.quality = filament::View::QualityLevel::HIGH;
     app->ctx.view->setDynamicResolutionOptions(dynRes);
 
-    // Filmic ACES Tone Mapping + FXAA + Temporal Dithering
     filament::ACESToneMapper toneMapper;
     app->colorGrading = filament::ColorGrading::Builder()
                             .toneMapper(&toneMapper)
@@ -148,13 +183,11 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[]) {
     app->ctx.view->setScene(app->ctx.scene);
     app->ctx.view->setCamera(app->ctx.camera);
 
-    // Default solid skybox until Step 2 HDRI Skybox loads
     app->ctx.skybox = filament::Skybox::Builder()
                           .color({0.07f, 0.13f, 0.22f, 1.0f})
                           .build(*app->ctx.engine);
     app->ctx.scene->setSkybox(app->ctx.skybox);
 
-    // Transparent UI View for crisp full-res ImGui overlay
     app->uiView->setPostProcessingEnabled(false);
     app->uiView->setShadowingEnabled(false);
     app->uiView->setBlendMode(filament::View::BlendMode::TRANSLUCENT);
@@ -169,7 +202,6 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[]) {
     SDL_GetWindowSizeInPixels(app->window, &w, &h);
     updateViewport(app, w, h);
 
-    // Initialize all registered actions from action/ folder
     for (IAction* action : ActionRegistry::all()) {
         action->onInit(app->ctx);
     }
@@ -190,24 +222,12 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event) {
 
         case SDL_EVENT_WILL_ENTER_BACKGROUND:
             app->paused = true;
-            if (app->swapChain) {
-                app->ctx.engine->destroy(app->swapChain);
-                app->swapChain = nullptr;
-            }
+            releaseSwapChainSafely(app);
             break;
 
         case SDL_EVENT_DID_ENTER_FOREGROUND:
-            if (void* nw = getAndroidNativeWindow(app->window)) {
-                setNativeWindowFrameRate(nw, TARGET_FPS);
-                app->swapChain = app->ctx.engine->createSwapChain(nw);
-                int w = 0, h = 0;
-                SDL_GetWindowSizeInPixels(app->window, &w, &h);
-                updateViewport(app, w, h);
-                app->lastFrameNs = SDL_GetTicksNS();
-                app->fpsWindowStartNs = app->lastFrameNs;
-                app->fpsFrameCount = 0;
-                app->paused = false;
-            }
+            app->paused = false;
+            app->needSwapChainRebuild = true;
             break;
 
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
@@ -251,9 +271,31 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event) {
 
 SDL_AppResult SDL_AppIterate(void* appstate) {
     auto* app = static_cast<AppState*>(appstate);
-    if (app->paused || !app->swapChain) {
+    if (app->paused) {
         SDL_Delay(16);
         return SDL_APP_CONTINUE;
+    }
+
+    // Safely rebuild SwapChain once the new Android Surface is live
+    if (app->needSwapChainRebuild || !app->swapChain) {
+        ANativeWindow* freshWindow = acquireFreshNativeWindow(app->window);
+        if (!freshWindow) {
+            SDL_Delay(16);
+            return SDL_APP_CONTINUE;
+        }
+        releaseSwapChainSafely(app);
+        app->nativeWindow = freshWindow;
+        setNativeWindowFrameRate(app->nativeWindow, TARGET_FPS);
+        app->swapChain = app->ctx.engine->createSwapChain(app->nativeWindow);
+
+        int w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(app->window, &w, &h);
+        updateViewport(app, w, h);
+
+        app->lastFrameNs = SDL_GetTicksNS();
+        app->fpsWindowStartNs = app->lastFrameNs;
+        app->fpsFrameCount = 0;
+        app->needSwapChainRebuild = false;
     }
 
     Uint64 frameStartNs = SDL_GetTicksNS();
@@ -272,7 +314,6 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
         }
     });
 
-    // Clear touch hover cleanly after click has been processed
     if (app->clearHoverAfterFrame) {
         ImGui::GetIO().AddMousePosEvent(-10000.0f, -10000.0f);
         app->clearHoverAfterFrame = false;
@@ -283,7 +324,6 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
         app->renderer->render(app->uiView);
         app->renderer->endFrame();
 
-        // Update real rendered FPS every 0.25s for clean readout
         app->fpsFrameCount++;
         Uint64 now = SDL_GetTicksNS();
         Uint64 windowNs = now - app->fpsWindowStartNs;
@@ -296,7 +336,6 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
         SDL_Delay(1);
     }
 
-    // Pace CPU loop cleanly to TARGET_FPS (120 FPS)
     Uint64 elapsedNs = SDL_GetTicksNS() - frameStartNs;
     if (elapsedNs < TARGET_FRAME_NS) {
         SDL_DelayNS(TARGET_FRAME_NS - elapsedNs);
@@ -324,7 +363,7 @@ void SDL_AppQuit(void* appstate, SDL_AppResult result) {
         app->ctx.engine->destroy(app->ctx.view);
         app->ctx.engine->destroy(app->ctx.scene);
         app->ctx.engine->destroy(app->renderer);
-        if (app->swapChain) app->ctx.engine->destroy(app->swapChain);
+        releaseSwapChainSafely(app);
         filament::Engine::destroy(&app->ctx.engine);
     }
 
