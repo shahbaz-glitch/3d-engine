@@ -7,8 +7,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #define STB_IMAGE_STATIC
@@ -23,6 +27,36 @@ namespace {
     std::mutex gSkyMutex;
     std::vector<uint8_t> gPendingBytes;
     bool gHasPendingSky = false;
+
+    std::string getTracePath() {
+        static std::string cached;
+        if (cached.empty()) {
+            if (char* dir = SDL_GetPrefPath("myengine", "3dengine")) {
+                cached = std::string(dir) + "sky_trace.txt";
+                SDL_free(dir);
+            }
+        }
+        return cached;
+    }
+
+    void writeTrace(const char* stage) {
+        const std::string path = getTracePath();
+        if (path.empty()) return;
+        std::ofstream out(path, std::ios::trunc);
+        if (out) {
+            out << stage;
+            out.flush();
+        }
+    }
+
+    std::string readLastTrace() {
+        const std::string path = getTracePath();
+        if (path.empty()) return {};
+        std::ifstream in(path);
+        std::string line;
+        if (in) std::getline(in, line);
+        return line;
+    }
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -47,14 +81,41 @@ static void launchAndroidSkyboxPicker() {
     jclass cls = env->GetObjectClass(activity);
     jmethodID mid = env->GetMethodID(cls, "openSkyboxPicker", "()V");
     if (mid) {
+        writeTrace("0:Picker");
         env->CallVoidMethod(activity, mid);
     }
+    if (env->ExceptionCheck()) env->ExceptionClear();
     env->DeleteLocalRef(cls);
     env->DeleteLocalRef(activity);
 }
 
-// Cap large HDR/gallery images to 2048x1024 and sanitize NaN/Inf values
-static float* buildSafe2KSkyPixels(float* src, int& w, int& h) {
+// Convert non-negative finite float -> IEEE-754 half float (native GLES 3.0+ RGBA16F)
+static uint16_t floatToHalf(float value) {
+    if (!std::isfinite(value) || value <= 0.0f) return 0;
+    if (value > MAX_HDR_VAL) value = MAX_HDR_VAL;
+
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+
+    uint32_t exp = (bits >> 23) & 0xFFu;
+    uint32_t mant = bits & 0x7FFFFFu;
+    if (exp == 0) return 0;
+
+    int newExp = static_cast<int>(exp) - 127 + 15;
+    if (newExp >= 31) return 0x7BFFu;
+    if (newExp <= 0) {
+        if (newExp < -10) return 0;
+        mant = (mant | 0x800000u) >> (1 - newExp);
+        return static_cast<uint16_t>((mant + 0x1000u) >> 13);
+    }
+
+    uint32_t halfBits = (static_cast<uint32_t>(newExp) << 10) + ((mant + 0x1000u) >> 13);
+    if (halfBits > 0x7BFFu) halfBits = 0x7BFFu;
+    return static_cast<uint16_t>(halfBits);
+}
+
+// Cap to 2048x1024 and pack as native RGBA16F (half the RAM, 100% GLES 3.2 filterable)
+static uint16_t* buildSafe2KHalfPixels(float* src, int& w, int& h) {
     int dstW = w;
     int dstH = h;
     while (dstW > MAX_SKY_W || dstH > MAX_SKY_H) {
@@ -63,17 +124,13 @@ static float* buildSafe2KSkyPixels(float* src, int& w, int& h) {
     }
 
     size_t count = static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4;
-    auto* dst = static_cast<float*>(std::malloc(count * sizeof(float)));
+    auto* dst = static_cast<uint16_t*>(std::malloc(count * sizeof(uint16_t)));
     if (!dst) {
         stbi_image_free(src);
         return nullptr;
     }
 
-    auto cleanChannel = [](float v) {
-        if (!std::isfinite(v) || v < 0.0f) return 0.0f;
-        return std::min(v, MAX_HDR_VAL);
-    };
-
+    constexpr uint16_t HALF_ONE = 0x3C00u;
     float sxScale = static_cast<float>(w) / static_cast<float>(dstW);
     float syScale = static_cast<float>(h) / static_cast<float>(dstH);
 
@@ -83,10 +140,10 @@ static float* buildSafe2KSkyPixels(float* src, int& w, int& h) {
             int sx = std::min(w - 1, static_cast<int>(x * sxScale));
             size_t sIdx = (static_cast<size_t>(sy) * w + sx) * 4;
             size_t dIdx = (static_cast<size_t>(y) * dstW + x) * 4;
-            dst[dIdx + 0] = cleanChannel(src[sIdx + 0]);
-            dst[dIdx + 1] = cleanChannel(src[sIdx + 1]);
-            dst[dIdx + 2] = cleanChannel(src[sIdx + 2]);
-            dst[dIdx + 3] = 1.0f;
+            dst[dIdx + 0] = floatToHalf(src[sIdx + 0]);
+            dst[dIdx + 1] = floatToHalf(src[sIdx + 1]);
+            dst[dIdx + 2] = floatToHalf(src[sIdx + 2]);
+            dst[dIdx + 3] = HALF_ONE;
         }
     }
 
@@ -109,7 +166,7 @@ class SkyboxAction : public IAction {
     float pitch = 0.0f;
     float rotateDeg = 0.0f;
     float brightness = 1.0f;
-    const char* statusText = "Default Sky";
+    std::string statusText = "Default Sky";
 
     void applyCamera(EngineContext& ctx) {
         if (!ctx.camera) return;
@@ -158,58 +215,70 @@ class SkyboxAction : public IAction {
     void loadSkyboxFromBytes(EngineContext& ctx, const std::vector<uint8_t>& bytes) {
         if (!ctx.engine || !ctx.scene || bytes.empty()) return;
 
+        writeTrace("1:Decode");
         int w = 0, h = 0, comp = 0;
         float* rawPixels = stbi_loadf_from_memory(
             bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp, 4);
 
         if (!rawPixels || w <= 0 || h <= 0) {
-            statusText = "Unsupported Image";
+            writeTrace("OK");
+            statusText = "Unsupported File";
             return;
         }
 
-        float* pixels = buildSafe2KSkyPixels(rawPixels, w, h);
+        writeTrace("2:Half");
+        uint16_t* pixels = buildSafe2KHalfPixels(rawPixels, w, h);
         if (!pixels) {
+            writeTrace("OK");
             statusText = "Memory Error";
             return;
         }
 
+        writeTrace("3:Upload");
         filament::Texture* equirect = filament::Texture::Builder()
             .width(static_cast<uint32_t>(w))
             .height(static_cast<uint32_t>(h))
             .levels(1)
-            .format(filament::Texture::InternalFormat::RGBA32F)
+            .format(filament::Texture::InternalFormat::RGBA16F)
             .sampler(filament::Texture::Sampler::SAMPLER_2D)
             .build(*ctx.engine);
 
         filament::Texture::PixelBufferDescriptor pbd(
             pixels,
-            static_cast<size_t>(w) * static_cast<size_t>(h) * 4 * sizeof(float),
+            static_cast<size_t>(w) * static_cast<size_t>(h) * 4 * sizeof(uint16_t),
             filament::Texture::Format::RGBA,
-            filament::Texture::Type::FLOAT,
+            filament::Texture::Type::HALF,
             [](void* buf, size_t, void*) { std::free(buf); }
         );
         equirect->setImage(*ctx.engine, 0, std::move(pbd));
+        ctx.engine->flushAndWait();
 
         filament::Texture* newSkyTex = nullptr;
         filament::Texture* newReflTex = nullptr;
         {
+            writeTrace("4:Cube");
             IBLPrefilterContext prefilter(*ctx.engine);
             IBLPrefilterContext::EquirectangularToCubemap eqToCube(prefilter);
-            IBLPrefilterContext::SpecularFilter specFilter(prefilter);
-
             newSkyTex = eqToCube(equirect);
+            ctx.engine->flushAndWait();
+
+            writeTrace("5:Spec");
+            IBLPrefilterContext::SpecularFilter specFilter(prefilter);
             newReflTex = specFilter(newSkyTex);
             ctx.engine->flushAndWait();
         }
         ctx.engine->destroy(equirect);
+        ctx.engine->flushAndWait();
 
         if (!newSkyTex || !newReflTex) {
             if (newSkyTex) ctx.engine->destroy(newSkyTex);
             if (newReflTex) ctx.engine->destroy(newReflTex);
+            writeTrace("OK");
             statusText = "Prefilter Failed";
             return;
         }
 
+        writeTrace("6:Apply");
         destroySkyResources(ctx);
         skyboxTex = newSkyTex;
         reflectionsTex = newReflTex;
@@ -226,9 +295,11 @@ class SkyboxAction : public IAction {
 
         ctx.scene->setSkybox(ctx.skybox);
         ctx.scene->setIndirectLight(ctx.indirectLight);
+        ctx.engine->flushAndWait();
 
         applyBrightness(ctx);
-        statusText = "2K Sky Ready";
+        writeTrace("OK");
+        statusText = "Sky Ready";
     }
 
 public:
@@ -237,12 +308,18 @@ public:
     void onInit(EngineContext& ctx) override {
         applyBrightness(ctx);
         applyCamera(ctx);
+
+        std::string prev = readLastTrace();
+        if (!prev.empty() && prev != "OK") {
+            statusText = "Prev: " + prev;
+            writeTrace("OK");
+        }
     }
 
     void onEvent(EngineContext& ctx, const SDL_Event& event) override {
         switch (event.type) {
             case SDL_EVENT_DID_ENTER_FOREGROUND:
-                resumeDelayFrames = 3;
+                resumeDelayFrames = 5;
                 break;
 
             case SDL_EVENT_FINGER_DOWN:
@@ -332,7 +409,7 @@ public:
                 resetToDefaultSky(ctx);
             }
             ImGui::SameLine();
-            ImGui::TextDisabled("%s", statusText);
+            ImGui::TextDisabled("%s", statusText.c_str());
 
             ImGui::End();
         }
