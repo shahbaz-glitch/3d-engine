@@ -4,11 +4,10 @@
 #include <filament-iblprefilter/IBLPrefilterContext.h>
 #include <filament/Texture.h>
 #include <jni.h>
-#include <math/mat3.h>
-#include <math/vec3.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <mutex>
 #include <vector>
 
@@ -17,6 +16,10 @@
 #include <stb_image.h>
 
 namespace {
+    constexpr int MAX_SKY_W = 2048;
+    constexpr int MAX_SKY_H = 1024;
+    constexpr float MAX_HDR_VAL = 50000.0f;
+
     std::mutex gSkyMutex;
     std::vector<uint8_t> gPendingBytes;
     bool gHasPendingSky = false;
@@ -50,6 +53,49 @@ static void launchAndroidSkyboxPicker() {
     env->DeleteLocalRef(activity);
 }
 
+// Cap large HDR/gallery images to 2048x1024 and sanitize NaN/Inf values
+static float* buildSafe2KSkyPixels(float* src, int& w, int& h) {
+    int dstW = w;
+    int dstH = h;
+    while (dstW > MAX_SKY_W || dstH > MAX_SKY_H) {
+        dstW = std::max(1, dstW / 2);
+        dstH = std::max(1, dstH / 2);
+    }
+
+    size_t count = static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4;
+    auto* dst = static_cast<float*>(std::malloc(count * sizeof(float)));
+    if (!dst) {
+        stbi_image_free(src);
+        return nullptr;
+    }
+
+    auto cleanChannel = [](float v) {
+        if (!std::isfinite(v) || v < 0.0f) return 0.0f;
+        return std::min(v, MAX_HDR_VAL);
+    };
+
+    float sxScale = static_cast<float>(w) / static_cast<float>(dstW);
+    float syScale = static_cast<float>(h) / static_cast<float>(dstH);
+
+    for (int y = 0; y < dstH; ++y) {
+        int sy = std::min(h - 1, static_cast<int>(y * syScale));
+        for (int x = 0; x < dstW; ++x) {
+            int sx = std::min(w - 1, static_cast<int>(x * sxScale));
+            size_t sIdx = (static_cast<size_t>(sy) * w + sx) * 4;
+            size_t dIdx = (static_cast<size_t>(y) * dstW + x) * 4;
+            dst[dIdx + 0] = cleanChannel(src[sIdx + 0]);
+            dst[dIdx + 1] = cleanChannel(src[sIdx + 1]);
+            dst[dIdx + 2] = cleanChannel(src[sIdx + 2]);
+            dst[dIdx + 3] = 1.0f;
+        }
+    }
+
+    stbi_image_free(src);
+    w = dstW;
+    h = dstH;
+    return dst;
+}
+
 class SkyboxAction : public IAction {
     filament::Texture* skyboxTex = nullptr;
     filament::Texture* reflectionsTex = nullptr;
@@ -57,6 +103,7 @@ class SkyboxAction : public IAction {
     bool panelOpen = false;
     bool isDragging = false;
     SDL_FingerID activeFinger = 0;
+    int resumeDelayFrames = 0;
 
     float yaw = 0.0f;
     float pitch = 0.0f;
@@ -80,16 +127,21 @@ class SkyboxAction : public IAction {
         ctx.camera->setExposure(16.0f, 1.0f / 125.0f, iso);
     }
 
-    void resetToDefaultSky(EngineContext& ctx) {
-        if (!ctx.engine || !ctx.scene) return;
-
-        ctx.scene->setSkybox(nullptr);
-        ctx.scene->setIndirectLight(nullptr);
-
+    void destroySkyResources(EngineContext& ctx) {
+        if (!ctx.engine) return;
+        if (ctx.scene) {
+            ctx.scene->setSkybox(nullptr);
+            ctx.scene->setIndirectLight(nullptr);
+        }
         if (ctx.skybox) { ctx.engine->destroy(ctx.skybox); ctx.skybox = nullptr; }
         if (ctx.indirectLight) { ctx.engine->destroy(ctx.indirectLight); ctx.indirectLight = nullptr; }
         if (skyboxTex) { ctx.engine->destroy(skyboxTex); skyboxTex = nullptr; }
         if (reflectionsTex) { ctx.engine->destroy(reflectionsTex); reflectionsTex = nullptr; }
+    }
+
+    void resetToDefaultSky(EngineContext& ctx) {
+        if (!ctx.engine || !ctx.scene) return;
+        destroySkyResources(ctx);
 
         ctx.skybox = filament::Skybox::Builder()
                          .color({0.07f, 0.13f, 0.22f, 1.0f})
@@ -107,20 +159,25 @@ class SkyboxAction : public IAction {
         if (!ctx.engine || !ctx.scene || bytes.empty()) return;
 
         int w = 0, h = 0, comp = 0;
-        float* pixels = stbi_loadf_from_memory(
+        float* rawPixels = stbi_loadf_from_memory(
             bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp, 4);
 
-        if (!pixels || w <= 0 || h <= 0) {
-            statusText = "Load Failed (Try JPG/PNG/HDR)";
+        if (!rawPixels || w <= 0 || h <= 0) {
+            statusText = "Unsupported Image";
             return;
         }
 
-        // Upload equirectangular image to GPU
+        float* pixels = buildSafe2KSkyPixels(rawPixels, w, h);
+        if (!pixels) {
+            statusText = "Memory Error";
+            return;
+        }
+
         filament::Texture* equirect = filament::Texture::Builder()
             .width(static_cast<uint32_t>(w))
             .height(static_cast<uint32_t>(h))
             .levels(1)
-            .format(filament::Texture::InternalFormat::RGBA16F)
+            .format(filament::Texture::InternalFormat::RGBA32F)
             .sampler(filament::Texture::Sampler::SAMPLER_2D)
             .build(*ctx.engine);
 
@@ -129,27 +186,31 @@ class SkyboxAction : public IAction {
             static_cast<size_t>(w) * static_cast<size_t>(h) * 4 * sizeof(float),
             filament::Texture::Format::RGBA,
             filament::Texture::Type::FLOAT,
-            [](void* buf, size_t, void*) { stbi_image_free(buf); }
+            [](void* buf, size_t, void*) { std::free(buf); }
         );
         equirect->setImage(*ctx.engine, 0, std::move(pbd));
 
-        // Convert equirectangular -> Cubemap Skybox + IBL Reflections on GPU
-        IBLPrefilterContext prefilter(*ctx.engine);
-        IBLPrefilterContext::EquirectangularToCubemap eqToCube(prefilter);
-        IBLPrefilterContext::SpecularFilter specFilter(prefilter);
+        filament::Texture* newSkyTex = nullptr;
+        filament::Texture* newReflTex = nullptr;
+        {
+            IBLPrefilterContext prefilter(*ctx.engine);
+            IBLPrefilterContext::EquirectangularToCubemap eqToCube(prefilter);
+            IBLPrefilterContext::SpecularFilter specFilter(prefilter);
 
-        filament::Texture* newSkyTex = eqToCube(equirect);
-        filament::Texture* newReflTex = specFilter(newSkyTex);
+            newSkyTex = eqToCube(equirect);
+            newReflTex = specFilter(newSkyTex);
+            ctx.engine->flushAndWait();
+        }
         ctx.engine->destroy(equirect);
 
-        // Safely replace old skybox & indirect light
-        ctx.scene->setSkybox(nullptr);
-        ctx.scene->setIndirectLight(nullptr);
-        if (ctx.skybox) ctx.engine->destroy(ctx.skybox);
-        if (ctx.indirectLight) ctx.engine->destroy(ctx.indirectLight);
-        if (skyboxTex) ctx.engine->destroy(skyboxTex);
-        if (reflectionsTex) ctx.engine->destroy(reflectionsTex);
+        if (!newSkyTex || !newReflTex) {
+            if (newSkyTex) ctx.engine->destroy(newSkyTex);
+            if (newReflTex) ctx.engine->destroy(newReflTex);
+            statusText = "Prefilter Failed";
+            return;
+        }
 
+        destroySkyResources(ctx);
         skyboxTex = newSkyTex;
         reflectionsTex = newReflTex;
 
@@ -167,7 +228,7 @@ class SkyboxAction : public IAction {
         ctx.scene->setIndirectLight(ctx.indirectLight);
 
         applyBrightness(ctx);
-        statusText = "Custom Sky Loaded";
+        statusText = "2K Sky Ready";
     }
 
 public:
@@ -180,6 +241,10 @@ public:
 
     void onEvent(EngineContext& ctx, const SDL_Event& event) override {
         switch (event.type) {
+            case SDL_EVENT_DID_ENTER_FOREGROUND:
+                resumeDelayFrames = 3;
+                break;
+
             case SDL_EVENT_FINGER_DOWN:
                 if (!ctx.uiWantsTouch && !isDragging) {
                     isDragging = true;
@@ -207,6 +272,11 @@ public:
     }
 
     void onUpdate(EngineContext& ctx, float) override {
+        if (resumeDelayFrames > 0) {
+            --resumeDelayFrames;
+            return;
+        }
+
         std::vector<uint8_t> bytes;
         {
             std::lock_guard<std::mutex> lock(gSkyMutex);
@@ -226,7 +296,6 @@ public:
                                      ImGuiWindowFlags_NoSavedSettings |
                                      ImGuiWindowFlags_NoMove;
 
-        // Compact top-left pill button + FPS badge
         ImGui::SetNextWindowPos(ImVec2(14, 18), ImGuiCond_Always);
         ImGui::SetNextWindowBgAlpha(0.65f);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.0f);
@@ -240,13 +309,12 @@ public:
         ImGui::TextDisabled("%.0f FPS", ctx.fps);
         ImGui::End();
 
-        // Compact expandable mini-panel
         if (panelOpen) {
             ImGui::SetNextWindowPos(ImVec2(14, 62), ImGuiCond_Always);
             ImGui::SetNextWindowBgAlpha(0.82f);
             ImGui::Begin("##SkyMenu", nullptr, pillFlags);
 
-            if (ImGui::Button("Pick Sky (Gallery / HDR)", ImVec2(215, 32))) {
+            if (ImGui::Button("Pick Sky (Max 2K)", ImVec2(205, 32))) {
                 launchAndroidSkyboxPicker();
             }
 
@@ -260,7 +328,7 @@ public:
                 applyCamera(ctx);
             }
 
-            if (ImGui::Button("Reset Default", ImVec2(110, 26))) {
+            if (ImGui::Button("Reset Default", ImVec2(105, 26))) {
                 resetToDefaultSky(ctx);
             }
             ImGui::SameLine();
@@ -273,15 +341,7 @@ public:
     }
 
     void onShutdown(EngineContext& ctx) override {
-        if (!ctx.engine) return;
-        if (ctx.scene) {
-            ctx.scene->setSkybox(nullptr);
-            ctx.scene->setIndirectLight(nullptr);
-        }
-        if (ctx.skybox) { ctx.engine->destroy(ctx.skybox); ctx.skybox = nullptr; }
-        if (ctx.indirectLight) { ctx.engine->destroy(ctx.indirectLight); ctx.indirectLight = nullptr; }
-        if (skyboxTex) { ctx.engine->destroy(skyboxTex); skyboxTex = nullptr; }
-        if (reflectionsTex) { ctx.engine->destroy(reflectionsTex); reflectionsTex = nullptr; }
+        destroySkyResources(ctx);
     }
 };
 
