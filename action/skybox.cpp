@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -22,8 +21,9 @@
 #include <stb_image.h>
 
 namespace {
-    constexpr uint32_t SKY_FACE_SIZE = 512;   // 512x512 per face = crisp 2K equirectangular equivalent
-    constexpr uint32_t REFL_BASE_SIZE = 64;   // 64 -> 1 (7 mip levels) for smooth IndirectLight reflections
+    constexpr uint32_t SKY_FACE_STD  = 512;   // Auto-used for <= 1K images
+    constexpr uint32_t SKY_FACE_HIGH = 1024;  // Auto-used for 2K/4K images
+    constexpr uint32_t REFL_BASE_SIZE = 64;   // 64 -> 1 (7 mip levels) for smooth IBL reflections
     constexpr uint8_t  REFL_MIP_LEVELS = 7;
     constexpr float    MAX_HDR_VAL = 50000.0f;
     constexpr float    PI = 3.14159265358979323846f;
@@ -33,36 +33,6 @@ namespace {
     std::mutex gSkyMutex;
     std::vector<uint8_t> gPendingBytes;
     bool gHasPendingSky = false;
-
-    std::string getTracePath() {
-        static std::string cached;
-        if (cached.empty()) {
-            if (char* dir = SDL_GetPrefPath("myengine", "3dengine")) {
-                cached = std::string(dir) + "sky_trace.txt";
-                SDL_free(dir);
-            }
-        }
-        return cached;
-    }
-
-    void writeTrace(const char* stage) {
-        const std::string path = getTracePath();
-        if (path.empty()) return;
-        std::ofstream out(path, std::ios::trunc);
-        if (out) {
-            out << stage;
-            out.flush();
-        }
-    }
-
-    std::string readLastTrace() {
-        const std::string path = getTracePath();
-        if (path.empty()) return {};
-        std::ifstream in(path);
-        std::string line;
-        if (in) std::getline(in, line);
-        return line;
-    }
 
     inline float cleanHdr(float v) {
         if (!std::isfinite(v) || v < 0.0f) return 0.0f;
@@ -97,12 +67,12 @@ namespace {
     // OpenGL / Filament cubemap face direction from normalized (u, v) in [-1, 1]
     inline void faceDirection(uint32_t face, float u, float v, float& dx, float& dy, float& dz) {
         switch (face) {
-            case 0: dx =  1.0f; dy = -v;    dz = -u;    break; // +X
-            case 1: dx = -1.0f; dy = -v;    dz =  u;    break; // -X
-            case 2: dx =  u;    dy =  1.0f; dz =  v;    break; // +Y
-            case 3: dx =  u;    dy = -1.0f; dz = -v;    break; // -Y
-            case 4: dx =  u;    dy = -v;    dz =  1.0f; break; // +Z
-            default: dx = -u;   dy = -v;    dz = -1.0f; break; // -Z
+            case 0:  dx =  1.0f; dy = -v;    dz = -u;    break; // +X
+            case 1:  dx = -1.0f; dy = -v;    dz =  u;    break; // -X
+            case 2:  dx =  u;    dy =  1.0f; dz =  v;    break; // +Y
+            case 3:  dx =  u;    dy = -1.0f; dz = -v;    break; // -Y
+            case 4:  dx =  u;    dy = -v;    dz =  1.0f; break; // +Z
+            default: dx = -u;    dy = -v;    dz = -1.0f; break; // -Z
         }
         float invLen = 1.0f / std::sqrt(dx * dx + dy * dy + dz * dz);
         dx *= invLen;
@@ -144,7 +114,7 @@ namespace {
         b = cleanHdr(p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11);
     }
 
-    // Compute 3-band irradiance Spherical Harmonics directly from equirectangular pixels
+    // 3-band irradiance Spherical Harmonics for realistic diffuse ambient lighting
     void computeIrradianceSH(const float* src, int w, int h, filament::math::float3 sh[9]) {
         for (int i = 0; i < 9; ++i) sh[i] = {0.0f, 0.0f, 0.0f};
 
@@ -154,12 +124,12 @@ namespace {
 
         for (int y = 0; y < SH_H; ++y) {
             float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(SH_H);
-            float theta = (0.5f - v) * PI; // [-pi/2, pi/2]
+            float theta = (0.5f - v) * PI;
             float cosTheta = std::cos(theta);
             float sinTheta = std::sin(theta);
 
             int sy = std::clamp(static_cast<int>(v * h), 0, h - 1);
-            float dOmega = cosTheta; // solid angle weight proportional to cos(latitude)
+            float wVal = cosTheta;
 
             for (int x = 0; x < SW; ++x) {
                 float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(SW);
@@ -177,10 +147,7 @@ namespace {
                     std::min(cleanHdr(p[2]), 50.0f)
                 };
 
-                float wVal = dOmega;
                 weightSum += wVal;
-
-                // Pre-convolved Lambertian SH basis weights
                 sh[0] += c * (0.282095f * wVal);
                 sh[1] += c * (0.488603f * dy * (2.0f / 3.0f) * wVal);
                 sh[2] += c * (0.488603f * dz * (2.0f / 3.0f) * wVal);
@@ -195,9 +162,7 @@ namespace {
 
         if (weightSum > 0.0f) {
             float scale = (4.0f * PI) / weightSum;
-            for (int i = 0; i < 9; ++i) {
-                sh[i] *= scale;
-            }
+            for (int i = 0; i < 9; ++i) sh[i] *= scale;
         }
     }
 }
@@ -224,7 +189,6 @@ static void launchAndroidSkyboxPicker() {
     jclass cls = env->GetObjectClass(activity);
     jmethodID mid = env->GetMethodID(cls, "openSkyboxPicker", "()V");
     if (mid) {
-        writeTrace("0:Picker");
         env->CallVoidMethod(activity, mid);
     }
     if (env->ExceptionCheck()) env->ExceptionClear();
@@ -294,55 +258,50 @@ class SkyboxAction : public IAction {
     void loadSkyboxFromBytes(EngineContext& ctx, const std::vector<uint8_t>& bytes) {
         if (!ctx.engine || !ctx.scene || bytes.empty()) return;
 
-        writeTrace("1:Decode");
         int w = 0, h = 0, comp = 0;
         float* rawPixels = stbi_loadf_from_memory(
             bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp, 4);
 
         if (!rawPixels || w <= 0 || h <= 0) {
-            writeTrace("OK");
             statusText = "Unsupported File";
             return;
         }
 
-        // Convert equirectangular -> 6 skybox faces (512x512) + 6 reflection faces (64x64) in parallel
-        writeTrace("2:CubeCPU");
+        // Auto-select cubemap face resolution: 512 for <= 1K, 1024 for 2K/4K
+        const uint32_t skyFaceSize = (w >= 2048) ? SKY_FACE_HIGH : SKY_FACE_STD;
+        const size_t skyFaceBytes = static_cast<size_t>(skyFaceSize) * skyFaceSize * 4 * sizeof(uint16_t);
         constexpr uint16_t HALF_ONE = 0x3C00u;
+
         std::array<uint16_t*, 6> skyFaces{};
         std::array<std::vector<float>, 6> reflBaseFaces{};
         std::array<std::thread, 6> workers;
 
-        for (uint32_t f = 0; f < 6; ++f) {
-            skyFaces[f] = static_cast<uint16_t*>(
-                std::malloc(static_cast<size_t>(SKY_FACE_SIZE) * SKY_FACE_SIZE * 4 * sizeof(uint16_t)));
-            reflBaseFaces[f].resize(static_cast<size_t>(REFL_BASE_SIZE) * REFL_BASE_SIZE * 4);
-        }
-
         bool allocOk = true;
         for (uint32_t f = 0; f < 6; ++f) {
+            skyFaces[f] = static_cast<uint16_t*>(std::malloc(skyFaceBytes));
+            reflBaseFaces[f].resize(static_cast<size_t>(REFL_BASE_SIZE) * REFL_BASE_SIZE * 4);
             if (!skyFaces[f]) allocOk = false;
         }
         if (!allocOk) {
             for (uint32_t f = 0; f < 6; ++f) std::free(skyFaces[f]);
             stbi_image_free(rawPixels);
-            writeTrace("OK");
             statusText = "Memory Error";
             return;
         }
 
         for (uint32_t f = 0; f < 6; ++f) {
-            workers[f] = std::thread([f, rawPixels, w, h, &skyFaces, &reflBaseFaces]() {
-                // High-res 512x512 face for Skybox
+            workers[f] = std::thread([f, rawPixels, w, h, skyFaceSize, &skyFaces, &reflBaseFaces]() {
                 uint16_t* dst = skyFaces[f];
-                for (uint32_t y = 0; y < SKY_FACE_SIZE; ++y) {
-                    float v = (2.0f * (static_cast<float>(y) + 0.5f) / static_cast<float>(SKY_FACE_SIZE)) - 1.0f;
-                    for (uint32_t x = 0; x < SKY_FACE_SIZE; ++x) {
-                        float u = (2.0f * (static_cast<float>(x) + 0.5f) / static_cast<float>(SKY_FACE_SIZE)) - 1.0f;
+                const float invSkySize = 1.0f / static_cast<float>(skyFaceSize);
+                for (uint32_t y = 0; y < skyFaceSize; ++y) {
+                    float v = (2.0f * (static_cast<float>(y) + 0.5f) * invSkySize) - 1.0f;
+                    for (uint32_t x = 0; x < skyFaceSize; ++x) {
+                        float u = (2.0f * (static_cast<float>(x) + 0.5f) * invSkySize) - 1.0f;
                         float dx, dy, dz, r, g, b;
                         faceDirection(f, u, v, dx, dy, dz);
                         sampleEquirect(rawPixels, w, h, dx, dy, dz, r, g, b);
 
-                        size_t idx = (static_cast<size_t>(y) * SKY_FACE_SIZE + x) * 4;
+                        size_t idx = (static_cast<size_t>(y) * skyFaceSize + x) * 4;
                         dst[idx + 0] = floatToHalf(r);
                         dst[idx + 1] = floatToHalf(g);
                         dst[idx + 2] = floatToHalf(b);
@@ -350,12 +309,12 @@ class SkyboxAction : public IAction {
                     }
                 }
 
-                // 64x64 base face for reflections mip chain
                 float* rDst = reflBaseFaces[f].data();
+                const float invReflSize = 1.0f / static_cast<float>(REFL_BASE_SIZE);
                 for (uint32_t y = 0; y < REFL_BASE_SIZE; ++y) {
-                    float v = (2.0f * (static_cast<float>(y) + 0.5f) / static_cast<float>(REFL_BASE_SIZE)) - 1.0f;
+                    float v = (2.0f * (static_cast<float>(y) + 0.5f) * invReflSize) - 1.0f;
                     for (uint32_t x = 0; x < REFL_BASE_SIZE; ++x) {
-                        float u = (2.0f * (static_cast<float>(x) + 0.5f) / static_cast<float>(REFL_BASE_SIZE)) - 1.0f;
+                        float u = (2.0f * (static_cast<float>(x) + 0.5f) * invReflSize) - 1.0f;
                         float dx, dy, dz, r, g, b;
                         faceDirection(f, u, v, dx, dy, dz);
                         sampleEquirect(rawPixels, w, h, dx, dy, dz, r, g, b);
@@ -378,11 +337,9 @@ class SkyboxAction : public IAction {
         }
         stbi_image_free(rawPixels);
 
-        // Upload 6-face Skybox Cubemap (zero GPU prefilter shader required!)
-        writeTrace("3:SkyTex");
         filament::Texture* newSkyTex = filament::Texture::Builder()
-            .width(SKY_FACE_SIZE)
-            .height(SKY_FACE_SIZE)
+            .width(skyFaceSize)
+            .height(skyFaceSize)
             .levels(1)
             .sampler(filament::Texture::Sampler::SAMPLER_CUBEMAP)
             .format(filament::Texture::InternalFormat::RGBA16F)
@@ -391,16 +348,14 @@ class SkyboxAction : public IAction {
         for (uint32_t f = 0; f < 6; ++f) {
             filament::Texture::PixelBufferDescriptor pbd(
                 skyFaces[f],
-                static_cast<size_t>(SKY_FACE_SIZE) * SKY_FACE_SIZE * 4 * sizeof(uint16_t),
+                skyFaceBytes,
                 filament::Texture::Format::RGBA,
                 filament::Texture::Type::HALF,
                 [](void* buf, size_t, void*) { std::free(buf); }
             );
-            newSkyTex->setImage(*ctx.engine, 0, 0, 0, f, SKY_FACE_SIZE, SKY_FACE_SIZE, 1, std::move(pbd));
+            newSkyTex->setImage(*ctx.engine, 0, 0, 0, f, skyFaceSize, skyFaceSize, 1, std::move(pbd));
         }
 
-        // Upload 7-level CPU-box-filtered Reflection Cubemap for future 3D models
-        writeTrace("4:ReflTex");
         filament::Texture* newReflTex = filament::Texture::Builder()
             .width(REFL_BASE_SIZE)
             .height(REFL_BASE_SIZE)
@@ -455,7 +410,6 @@ class SkyboxAction : public IAction {
             }
         }
 
-        writeTrace("5:Apply");
         destroySkyResources(ctx);
         skyboxTex = newSkyTex;
         reflectionsTex = newReflTex;
@@ -476,8 +430,7 @@ class SkyboxAction : public IAction {
         ctx.engine->flushAndWait();
 
         applyBrightness(ctx);
-        writeTrace("OK");
-        statusText = "Sky Ready";
+        statusText = (skyFaceSize >= SKY_FACE_HIGH) ? "Sky Ready (1024)" : "Sky Ready (512)";
     }
 
 public:
@@ -486,12 +439,6 @@ public:
     void onInit(EngineContext& ctx) override {
         applyBrightness(ctx);
         applyCamera(ctx);
-
-        std::string prev = readLastTrace();
-        if (!prev.empty() && prev != "OK") {
-            statusText = "Prev: " + prev;
-            writeTrace("OK");
-        }
     }
 
     void onEvent(EngineContext& ctx, const SDL_Event& event) override {
@@ -509,8 +456,8 @@ public:
 
             case SDL_EVENT_FINGER_MOTION:
                 if (isDragging && event.tfinger.fingerID == activeFinger) {
-                    yaw -= event.tfinger.dx * 3.2f;
-                    pitch = std::clamp(pitch + event.tfinger.dy * 2.2f, -1.48f, 1.48f);
+                    yaw -= event.tfinger.dx * 2.6f;
+                    pitch = std::clamp(pitch + event.tfinger.dy * 2.0f, -1.48f, 1.48f);
                     applyCamera(ctx);
                 }
                 break;
