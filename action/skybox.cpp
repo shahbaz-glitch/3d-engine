@@ -34,6 +34,7 @@ namespace {
     constexpr uint64_t MAX_IMAGE_PIXELS = 33'554'432ULL;      // 8192 * 4096
 
     constexpr float    MAX_HDR_VAL = 50000.0f;
+    constexpr float    EYE_ABOVE_GROUND = 2.0f;
     constexpr float    PI = 3.14159265358979323846f;
     constexpr float    INV_PI = 1.0f / PI;
     constexpr float    INV_TWO_PI = 1.0f / (2.0f * PI);
@@ -67,7 +68,6 @@ namespace {
         return std::min(v, MAX_HDR_VAL);
     }
 
-    // Non-negative float -> IEEE-754 half float (native GLES 3.0+ RGBA16F)
     inline uint16_t floatToHalf(float value) {
         value = cleanHdr(value);
         if (value <= 0.0f) return 0;
@@ -92,7 +92,6 @@ namespace {
         return static_cast<uint16_t>(halfBits);
     }
 
-    // OpenGL / Filament cubemap face direction from normalized (u, v) in [-1, 1]
     inline void faceDirection(uint32_t face, float u, float v, float& dx, float& dy, float& dz) {
         switch (face) {
             case 0:  dx =  1.0f; dy = -v;    dz = -u;    break; // +X
@@ -108,7 +107,6 @@ namespace {
         dz *= invLen;
     }
 
-    // Exact bilinear equirectangular sampling with proper north/south pole clamping
     inline void sampleEquirect(const float* src, int w, int h, float dx, float dy, float dz,
                                float& r, float& g, float& b) {
         float u = std::atan2(dz, dx) * INV_TWO_PI + 0.5f;
@@ -144,7 +142,6 @@ namespace {
         b = cleanHdr(p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11);
     }
 
-    // 3-band irradiance Spherical Harmonics for diffuse ambient lighting
     void computeIrradianceSH(const float* src, int w, int h, filament::math::float3 sh[9]) {
         for (int i = 0; i < 9; ++i) sh[i] = {0.0f, 0.0f, 0.0f};
 
@@ -196,7 +193,6 @@ namespace {
         }
     }
 
-    // Runs completely off the render thread: decode + cubemap + reflection mipmaps + SH
     std::unique_ptr<PreparedSkyData> prepareSkyOnCpu(const std::vector<uint8_t>& bytes,
                                                      const std::atomic<bool>& cancel) {
         auto out = std::make_unique<PreparedSkyData>();
@@ -277,7 +273,6 @@ namespace {
                     }
                 }
 
-                // Base reflection face + box-filtered mip chain on CPU
                 std::vector<float> cur(static_cast<size_t>(REFL_BASE_SIZE) * REFL_BASE_SIZE * 4);
                 const float invReflSize = 1.0f / static_cast<float>(REFL_BASE_SIZE);
                 for (uint32_t y = 0; y < REFL_BASE_SIZE; ++y) {
@@ -349,17 +344,11 @@ Java_com_myengine_MainActivity_nativeOnSkyboxBytes(JNIEnv* env, jclass, jbyteArr
     if (!data) return;
     jsize len = env->GetArrayLength(data);
 
-    if (len <= 0) {
+    if (len <= 0 || static_cast<size_t>(len) > MAX_INPUT_BYTES) {
         std::lock_guard<std::mutex> lock(gSkyMutex);
         gPendingTooLarge = true;
         gHasPendingSky = false;
         gPendingBytes.clear();
-        return;
-    }
-
-    if (static_cast<size_t>(len) > MAX_INPUT_BYTES) {
-        std::lock_guard<std::mutex> lock(gSkyMutex);
-        gPendingTooLarge = true;
         return;
     }
 
@@ -403,25 +392,29 @@ class SkyboxAction : public IAction {
     std::mutex readyMutex;
     std::unique_ptr<PreparedSkyData> readySky;
 
-    bool panelOpen = false;
     bool isDragging = false;
     SDL_FingerID activeFinger = 0;
     int resumeDelayFrames = 0;
 
     float yaw = 0.0f;
-    float pitch = 0.0f;
+    float pitch = -0.10f;
     float rotateDeg = 0.0f;
     float brightness = 1.0f;
+    float lastGroundY = 0.0f;
     std::string statusText = "Default Sky";
 
     void applyCamera(EngineContext& ctx) {
         if (!ctx.camera) return;
+        float groundY = ctx.sampleGroundHeight ? ctx.sampleGroundHeight(0.0f, 0.0f) : 0.0f;
+        lastGroundY = groundY;
+        double eyeY = static_cast<double>(groundY + EYE_ABOVE_GROUND);
+
         float totalYaw = yaw + rotateDeg * (PI / 180.0f);
         float cosP = std::cos(pitch);
         double dx = std::sin(totalYaw) * cosP;
         double dy = std::sin(pitch);
         double dz = -std::cos(totalYaw) * cosP;
-        ctx.camera->lookAt({0.0, 1.5, 0.0}, {dx, 1.5 + dy, dz}, {0.0, 1.0, 0.0});
+        ctx.camera->lookAt({0.0, eyeY, 0.0}, {dx, eyeY + dy, dz}, {0.0, 1.0, 0.0});
     }
 
     void applyBrightness(EngineContext& ctx) {
@@ -458,7 +451,6 @@ class SkyboxAction : public IAction {
         statusText = "Default Sky";
     }
 
-    // Upload prepared CPU cubemaps to Filament on the render thread (retains old skybox on failure)
     void applyPreparedSky(EngineContext& ctx, std::unique_ptr<PreparedSkyData> data) {
         if (!ctx.engine || !ctx.scene || !data) return;
         if (!data->ok) {
@@ -539,7 +531,6 @@ class SkyboxAction : public IAction {
             return;
         }
 
-        // Swap cleanly only after all new GPU resources are ready
         destroySkyResources(ctx);
         skyboxTex = newSkyTex;
         reflectionsTex = newReflTex;
@@ -599,7 +590,14 @@ public:
     }
 
     void onUpdate(EngineContext& ctx, float) override {
-        // 1. Apply completed background skybox on render thread (zero frame freeze)
+        // Keep camera cleanly above terrain whenever ground mode or height changes
+        if (ctx.sampleGroundHeight) {
+            float gy = ctx.sampleGroundHeight(0.0f, 0.0f);
+            if (std::fabs(gy - lastGroundY) > 0.001f) {
+                applyCamera(ctx);
+            }
+        }
+
         std::unique_ptr<PreparedSkyData> completed;
         {
             std::lock_guard<std::mutex> lock(readyMutex);
@@ -619,7 +617,6 @@ public:
             return;
         }
 
-        // 2. Kick off next pending skybox decode on background thread
         if (!workerBusy.load()) {
             std::vector<uint8_t> bytes;
             bool tooLarge = false;
@@ -658,6 +655,8 @@ public:
                                      ImGuiWindowFlags_NoSavedSettings |
                                      ImGuiWindowFlags_NoMove;
 
+        const bool panelOpen = (ctx.activeTopPanel == 1);
+
         ImGui::SetNextWindowPos(ImVec2(14, 18), ImGuiCond_Always);
         ImGui::SetNextWindowBgAlpha(0.65f);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.0f);
@@ -666,7 +665,7 @@ public:
         ImGui::Begin("##SkyPill", nullptr, pillFlags);
         ctx.recordGuiWindow();
         if (ImGui::Button(panelOpen ? "Sky  v" : "Sky  >")) {
-            panelOpen = !panelOpen;
+            ctx.activeTopPanel = panelOpen ? 0 : 1;
         }
         ImGui::SameLine();
         ImGui::TextDisabled("%.0f FPS", ctx.fps);
