@@ -209,6 +209,115 @@ jobs:
           path: prebuilt/filament-arm64
           key: filament-arm64-${{ env.FILAMENT_VERSION }}-ndk-${{ env.NDK_VERSION }}-gles32-full-v6
 
+      - name: Restore Filament matc Tool (${{ env.FILAMENT_VERSION }})
+        id: cache-matc
+        uses: actions/cache/restore@v5
+        with:
+          path: prebuilt/filament-tools
+          key: filament-matc-${{ env.FILAMENT_VERSION }}-linux-v1
+
+      - name: Setup Filament matc (${{ env.FILAMENT_VERSION }})
+        if: steps.cache-matc.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p prebuilt/filament-tools/bin
+          MATC_BIN="prebuilt/filament-tools/bin/matc"
+
+          # 1. Reuse freshly built matc if Filament was built in this run
+          BUILT_MATC=$(find third_party/filament/out -type f -name matc 2>/dev/null | head -n 1 || true)
+          if [ -n "$BUILT_MATC" ]; then
+            cp "$BUILT_MATC" "$MATC_BIN"
+            chmod +x "$MATC_BIN"
+          fi
+
+          # 2. Otherwise fetch official v1.81.1 Linux matc binary (~3s)
+          if [ ! -x "$MATC_BIN" ]; then
+            LINUX_URL=$(python3 - << 'PYEOF'
+          import json, os, urllib.request
+          ver = os.environ["FILAMENT_VERSION"]
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/google/filament/releases/tags/{ver}",
+              headers={"User-Agent": "3d-engine-ci"}
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  data = json.load(resp)
+              for asset in data.get("assets", []):
+                  name = asset.get("name", "")
+                  if "linux" in name and name.endswith(".tgz"):
+                      print(asset["browser_download_url"])
+                      break
+          except Exception:
+              pass
+          PYEOF
+            )
+            if [ -n "$LINUX_URL" ]; then
+              echo "Downloading official matc from: $LINUX_URL"
+              mkdir -p /tmp/filament-linux
+              curl -fsSL "$LINUX_URL" | tar -xz -C /tmp/filament-linux
+              FOUND_MATC=$(find /tmp/filament-linux -type f -name matc | head -n 1)
+              if [ -n "$FOUND_MATC" ]; then
+                cp "$FOUND_MATC" "$MATC_BIN"
+                chmod +x "$MATC_BIN"
+              fi
+            fi
+          fi
+
+          # 3. Verify matc executes cleanly; fallback to host build if needed
+          if ! "$MATC_BIN" --version >/dev/null 2>&1; then
+            echo "Building host matc from source (${FILAMENT_VERSION})..."
+            if [ ! -d third_party/filament ]; then
+              git clone --depth 1 --branch "${FILAMENT_VERSION}" \
+                https://github.com/google/filament.git third_party/filament
+            fi
+            cmake -S third_party/filament -B third_party/filament/out/cmake-release -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_C_COMPILER=clang \
+              -DCMAKE_CXX_COMPILER=clang++ \
+              -DFILAMENT_SKIP_SAMPLES=ON \
+              -DFILAMENT_SKIP_SDL2=ON \
+              -DFILAMENT_SUPPORTS_VULKAN=OFF
+            cmake --build third_party/filament/out/cmake-release --target matc -j$(nproc)
+            FOUND_MATC=$(find third_party/filament/out -type f -name matc | head -n 1)
+            cp "$FOUND_MATC" "$MATC_BIN"
+            chmod +x "$MATC_BIN"
+          fi
+
+          "$MATC_BIN" --version
+
+      - name: Save Filament matc Cache
+        if: steps.cache-matc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: prebuilt/filament-tools
+          key: filament-matc-${{ env.FILAMENT_VERSION }}-linux-v1
+
+      - name: Compile Filament Materials (matc)
+        run: |
+          mkdir -p build-materials generated
+          for mat in materials/*.mat; do
+            if [ -f "$mat" ]; then
+              NAME=$(basename "$mat" .mat)
+              echo "Compiling $mat -> generated/${NAME}_mat.h"
+              prebuilt/filament-tools/bin/matc -p mobile -a opengl -o "build-materials/${NAME}.filamat" "$mat"
+              python3 - "$NAME" "build-materials/${NAME}.filamat" "generated/${NAME}_mat.h" << 'PYEOF'
+          import sys
+          name, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]
+          sym = name.upper()
+          with open(src, "rb") as f:
+              data = f.read()
+          with open(dst, "w") as out:
+              out.write("#pragma once\n#include <cstddef>\n#include <cstdint>\n\n")
+              out.write(f"inline constexpr uint8_t {sym}_MAT_DATA[] = {{\n")
+              for i in range(0, len(data), 16):
+                  chunk = ", ".join(f"0x{b:02x}" for b in data[i:i+16])
+                  out.write(f"    {chunk},\n")
+              out.write("};\n")
+              out.write(f"inline constexpr size_t {sym}_MAT_SIZE = sizeof({sym}_MAT_DATA);\n")
+          print(f"Embedded {len(data)} bytes -> {dst}")
+          PYEOF
+            fi
+          done
+
       - name: Fetch SDL3 (${{ env.SDL3_VERSION }})
         run: |
           git clone --depth 1 --branch "release-${SDL3_VERSION}" \
@@ -271,7 +380,7 @@ jobs:
                   minSdk = ${MIN_SDK}
                   targetSdk = ${TARGET_SDK}
                   versionCode = 1
-                  versionName = "1.0-step2-clean"
+                  versionName = "1.0-step3a-ground"
 
                   ndk {
                       abiFilters += "arm64-v8a"
@@ -330,7 +439,7 @@ jobs:
           </manifest>
           EOF
 
-          # MainActivity.java (SDL3 + Memory-Safe Android Gallery/HDR Picker)
+          # MainActivity.java (SDL3 + Safe Skybox & Heightmap Pickers)
           cat << 'EOF' > app/src/main/java/com/myengine/MainActivity.java
           package com.myengine;
 
@@ -343,55 +452,75 @@ jobs:
 
           public class MainActivity extends SDLActivity {
               private static final int REQ_PICK_SKYBOX = 1001;
-              private static final int MAX_SKYBOX_BYTES = 64 * 1024 * 1024; // 64 MiB cap
+              private static final int REQ_PICK_HEIGHTMAP = 1002;
+              private static final int MAX_SKYBOX_BYTES = 64 * 1024 * 1024;
+              private static final int MAX_HEIGHTMAP_BYTES = 32 * 1024 * 1024;
 
               private static native void nativeOnSkyboxBytes(byte[] data);
+              private static native void nativeOnHeightmapBytes(byte[] data);
 
               @Override
               protected String[] getLibraries() {
                   return new String[] { "c++_shared", "SDL3", "main" };
               }
 
-              public void openSkyboxPicker() {
+              private void launchFilePicker(int requestCode) {
                   runOnUiThread(() -> {
                       try {
                           Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                           intent.addCategory(Intent.CATEGORY_OPENABLE);
                           intent.setType("*/*");
-                          startActivityForResult(intent, REQ_PICK_SKYBOX);
+                          startActivityForResult(intent, requestCode);
                       } catch (Throwable t) {
                           t.printStackTrace();
                       }
                   });
               }
 
+              public void openSkyboxPicker() {
+                  launchFilePicker(REQ_PICK_SKYBOX);
+              }
+
+              public void openHeightmapPicker() {
+                  launchFilePicker(REQ_PICK_HEIGHTMAP);
+              }
+
+              private void readUriAsync(Uri uri, int maxBytes, boolean isHeightmap) {
+                  new Thread(() -> {
+                      try (InputStream is = getContentResolver().openInputStream(uri);
+                           ByteArrayOutputStream os = new ByteArrayOutputStream()) {
+                          if (is == null) return;
+                          byte[] chunk = new byte[65536];
+                          int total = 0;
+                          int read;
+                          while ((read = is.read(chunk)) != -1) {
+                              total += read;
+                              if (total > maxBytes) {
+                                  if (isHeightmap) nativeOnHeightmapBytes(new byte[0]);
+                                  else nativeOnSkyboxBytes(new byte[0]);
+                                  return;
+                              }
+                              os.write(chunk, 0, read);
+                          }
+                          if (isHeightmap) nativeOnHeightmapBytes(os.toByteArray());
+                          else nativeOnSkyboxBytes(os.toByteArray());
+                      } catch (Throwable t) {
+                          t.printStackTrace();
+                      }
+                  }).start();
+              }
+
               @Override
               protected void onActivityResult(int requestCode, int resultCode, Intent data) {
                   super.onActivityResult(requestCode, resultCode, data);
-                  if (requestCode == REQ_PICK_SKYBOX && resultCode == Activity.RESULT_OK && data != null) {
-                      Uri uri = data.getData();
-                      if (uri != null) {
-                          new Thread(() -> {
-                              try (InputStream is = getContentResolver().openInputStream(uri);
-                                   ByteArrayOutputStream os = new ByteArrayOutputStream()) {
-                                  if (is == null) return;
-                                  byte[] chunk = new byte[65536];
-                                  int total = 0;
-                                  int read;
-                                  while ((read = is.read(chunk)) != -1) {
-                                      total += read;
-                                      if (total > MAX_SKYBOX_BYTES) {
-                                          nativeOnSkyboxBytes(new byte[0]);
-                                          return;
-                                      }
-                                      os.write(chunk, 0, read);
-                                  }
-                                  nativeOnSkyboxBytes(os.toByteArray());
-                              } catch (Throwable t) {
-                                  t.printStackTrace();
-                              }
-                          }).start();
-                      }
+                  if (resultCode != Activity.RESULT_OK || data == null) return;
+                  Uri uri = data.getData();
+                  if (uri == null) return;
+
+                  if (requestCode == REQ_PICK_SKYBOX) {
+                      readUriAsync(uri, MAX_SKYBOX_BYTES, false);
+                  } else if (requestCode == REQ_PICK_HEIGHTMAP) {
+                      readUriAsync(uri, MAX_HEIGHTMAP_BYTES, true);
                   }
               }
           }
