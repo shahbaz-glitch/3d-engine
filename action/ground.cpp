@@ -77,7 +77,6 @@ namespace {
     // Pack orthonormal right-handed [T, B, N] basis into Filament SHORT4 quaternion
     inline void packNormalToQuat(float nx, float ny, float nz,
                                  int16_t& qx, int16_t& qy, int16_t& qz, int16_t& qw) {
-        // Tangent along +X orthogonalized against N (ny > 0 for all heightfields)
         float tx = 1.0f - nx * nx;
         float ty = -nx * ny;
         float tz = -nx * nz;
@@ -89,12 +88,10 @@ namespace {
             tx = 1.0f; ty = 0.0f; tz = 0.0f;
         }
 
-        // Bitangent B = N x T (guarantees right-handed T x B = N)
         float bx = ny * tz - nz * ty;
         float by = nz * tx - nx * tz;
         float bz = nx * ty - ny * tx;
 
-        // Rotation matrix columns: col0 = T, col1 = B, col2 = N
         float m00 = tx, m01 = bx, m02 = nx;
         float m10 = ty, m11 = by, m12 = ny;
         float m20 = tz, m21 = bz, m22 = nz;
@@ -127,7 +124,6 @@ namespace {
             z = 0.25f * s;
         }
 
-        // Keep w strictly positive so Filament SHORT4 preserves right-handed sign
         if (w < 0.0f) { x = -x; y = -y; z = -z; w = -w; }
         if (w < 1e-4f) w = 1e-4f;
         float invQ = 1.0f / std::sqrt(x * x + y * y + z * z + w * w);
@@ -137,7 +133,6 @@ namespace {
         qw = std::max<int16_t>(1, packSnorm16(w * invQ));
     }
 
-    // Smooth deterministic 2D value noise + 4-octave FBM for procedural hills
     inline float hash2D(int x, int z) {
         uint32_t h = static_cast<uint32_t>(x) * 374761393u + static_cast<uint32_t>(z) * 668265263u;
         h = (h ^ (h >> 13)) * 1274126177u;
@@ -150,7 +145,6 @@ namespace {
         float xf = x - static_cast<float>(xi);
         float zf = z - static_cast<float>(zi);
 
-        // Quintic smoothstep for C2-continuous hills
         float u = xf * xf * xf * (xf * (xf * 6.0f - 15.0f) + 10.0f);
         float v = zf * zf * zf * (zf * (zf * 6.0f - 15.0f) + 10.0f);
 
@@ -177,7 +171,6 @@ namespace {
             amp *= 0.48f;
         }
 
-        // Gentle open clearing near origin so initial camera view looks across scenic hills
         float dist = std::sqrt(worldX * worldX + worldZ * worldZ);
         float centerMask = std::clamp((dist - 4.0f) / 22.0f, 0.0f, 1.0f);
         centerMask = centerMask * centerMask * (3.0f - 2.0f * centerMask);
@@ -191,7 +184,7 @@ namespace {
         float heightScale = 10.0f;
         int mapW = 0;
         int mapH = 0;
-        std::vector<float> mapSamples; // Normalized [0..1] luminance grid
+        std::vector<float> mapSamples;
 
         bool hasMap() const {
             return mapW > 1 && mapH > 1 &&
@@ -240,7 +233,6 @@ namespace {
         std::string errorMsg;
     };
 
-    // Off-thread safe heightmap decode (PNG / JPG / BMP / TGA / HDR)
     std::unique_ptr<DecodedHeightmap> decodeHeightmapOnCpu(const std::vector<uint8_t>& bytes,
                                                            const std::atomic<bool>& cancel) {
         auto out = std::make_unique<DecodedHeightmap>();
@@ -271,7 +263,6 @@ namespace {
         }
         if (cancel.load()) return out;
 
-        // Downsample large heightmaps cleanly to <= 512x512 for fast sampling & tiny RAM
         constexpr int MAX_STORED = 512;
         int dstW = w;
         int dstH = h;
@@ -301,7 +292,6 @@ namespace {
             }
         }
 
-        // Normalize cleanly to [0..1] so HDR or low-contrast maps always give predictable height
         float range = maxV - minV;
         if (range > 1e-5f) {
             float invRange = 1.0f / range;
@@ -316,7 +306,6 @@ namespace {
         return out;
     }
 
-    // Build smooth vertex positions + central-difference normals for a TerrainPatch
     bool buildPatchVertices(const HeightSource& source,
                             VertexBufferPtr& outVerts,
                             float& outMinY,
@@ -380,7 +369,6 @@ namespace {
         return true;
     }
 
-    // Single modular terrain patch (can be instanced into chunks later without rewrite)
     struct TerrainPatch {
         filament::VertexBuffer* vertexBuffer = nullptr;
         filament::IndexBuffer* indexBuffer = nullptr;
@@ -416,7 +404,6 @@ namespace {
                 return false;
             }
 
-            // Build CCW upward-facing triangle indices once
             auto* rawIndices = static_cast<uint16_t*>(
                 std::malloc(static_cast<size_t>(INDEX_COUNT) * sizeof(uint16_t)));
             if (!rawIndices) {
@@ -486,8 +473,10 @@ namespace {
             if (!ri) return;
             float centerY = 0.5f * (minY + maxY);
             float halfY = std::max(0.5f, 0.5f * (maxY - minY) + 0.5f);
-            rm.setAxisAlignedBoundingBox(
-                ri, filament::Box().set({0.0f, centerY, 0.0f}, {WORLD_HALF, halfY, WORLD_HALF}));
+            filament::Box box{};
+            box.center = {0.0f, centerY, 0.0f};
+            box.halfExtent = {WORLD_HALF, halfY, WORLD_HALF};
+            rm.setAxisAlignedBoundingBox(ri, box);
         }
 
         void destroy(filament::Engine& engine, filament::Scene& scene) {
@@ -495,7 +484,7 @@ namespace {
                 scene.remove(entity);
                 engine.destroy(entity);
                 utils::EntityManager::get().destroy(entity);
-                entity.clear();
+                entity = utils::Entity();
             }
             if (vertexBuffer) {
                 engine.destroy(vertexBuffer);
@@ -653,7 +642,6 @@ public:
             return;
         }
 
-        // Expose exact ground height query for camera, player, vehicles & physics
         ctx.sampleGroundHeight = [this](float x, float z) -> float {
             return heightSource.sampleWorld(x, z);
         };
@@ -666,7 +654,6 @@ public:
     }
 
     void onUpdate(EngineContext& ctx, float) override {
-        // 1. Apply decoded heightmap on render thread
         std::unique_ptr<DecodedHeightmap> completed;
         {
             std::lock_guard<std::mutex> lock(readyMutex);
@@ -693,7 +680,6 @@ public:
             return;
         }
 
-        // 2. Start background heightmap decode if user picked a file
         if (!workerBusy.load()) {
             std::vector<uint8_t> bytes;
             bool tooLarge = false;
