@@ -61,13 +61,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build clang libc++-dev libc++abi-dev
 
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses \vert{}\vert{} true$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
+          set +e +o pipefail
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses
+          set -e -o pipefail
+
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
             "platforms;android-${COMPILE_SDK}" \
             "build-tools;${BUILD_TOOLS}" \
             "cmake;3.31.6"
 
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --channel=3 "ndk;${NDK_VERSION}" || \
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;${NDK_VERSION}"
+          if ! $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --channel=3 "ndk;${NDK_VERSION}"; then
+            $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;${NDK_VERSION}"
+          fi
 
           echo "NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> $GITHUB_ENV
 
@@ -118,7 +123,7 @@ jobs:
           TARGETS="filament backend filagui imgui ibl ktxreader image camutils gltfio_core"
           for opt in filament-iblprefilter uberarchive; do
             if ninja -C build-filament-android -t query "$opt" >/dev/null 2>&1; then
-              TARGETS="$TARGETS$opt"
+              TARGETS="$TARGETS $opt"
             fi
           done
           echo "Building Filament targets: $TARGETS"
@@ -134,7 +139,9 @@ jobs:
           cp -r third_party/filament/filament/include/. prebuilt/filament-arm64/include/
           cp -r third_party/filament/filament/backend/include/. prebuilt/filament-arm64/include/
           for lib_inc in third_party/filament/libs/*/include; do
-            [ -d "$lib_inc" ] && cp -r "$lib_inc/." prebuilt/filament-arm64/include/
+            if [ -d "$lib_inc" ]; then
+              cp -r "$lib_inc/." prebuilt/filament-arm64/include/
+            fi
           done
           find third_party/filament/third_party/imgui -maxdepth 2 -name "*.h" -exec cp -n {} prebuilt/filament-arm64/include/imgui/ \;
           find third_party/filament/third_party/stb -maxdepth 2 -name "*.h" -exec cp -n {} prebuilt/filament-arm64/include/stb/ \;
