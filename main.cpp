@@ -218,6 +218,12 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[]) {
     dynRes.quality = filament::View::QualityLevel::HIGH;
     app->ctx.view->setDynamicResolutionOptions(dynRes);
 
+    // 4x MSAA eliminates horizon & 3D geometry edge jaggedness (virtually free on mobile tile GPUs)
+    filament::View::MultiSampleAntiAliasingOptions msaaOpts{};
+    msaaOpts.enabled = true;
+    msaaOpts.sampleCount = 4;
+    app->ctx.view->setMultiSampleAntiAliasingOptions(msaaOpts);
+
     filament::ACESToneMapper toneMapper;
     app->colorGrading = filament::ColorGrading::Builder()
                             .toneMapper(&toneMapper)
