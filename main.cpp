@@ -23,10 +23,9 @@
 #include <utils/EntityManager.h>
 #include <utils/Path.h>
 
-#include "api.h"
+#include <algorithm>
 
-constexpr float TARGET_FPS = 120.0f;
-constexpr Uint64 TARGET_FRAME_NS = static_cast<Uint64>(1'000'000'000.0 / TARGET_FPS);
+#include "api.h"
 
 struct AppState {
     SDL_Window* window = nullptr;
@@ -39,14 +38,50 @@ struct AppState {
     utils::Entity cameraEntity;
 
     EngineContext ctx{};
+    float targetFps = 120.0f;
+    Uint64 targetFrameNs = static_cast<Uint64>(1'000'000'000.0 / 120.0);
+
+    bool actionsInitialized = false;
     bool paused = false;
     bool needSwapChainRebuild = false;
     bool clearHoverAfterFrame = false;
+
+    // Explicit per-finger UI touch ownership (prevents stale WantCaptureMouse glitches)
+    bool uiFingerActive = false;
+    SDL_FingerID uiFingerId = 0;
+
     Uint64 lastFrameNs = 0;
     Uint64 fpsWindowStartNs = 0;
     uint32_t fpsFrameCount = 0;
     float uiScale = 2.5f;
 };
+
+// Detect highest clean display refresh tier (60 / 90 / 120 Hz) supported by the device
+static float detectTargetFps(SDL_Window* window) {
+    float bestHz = 0.0f;
+    SDL_DisplayID displayId = SDL_GetDisplayForWindow(window);
+    if (displayId != 0) {
+        int count = 0;
+        if (SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(displayId, &count)) {
+            for (int i = 0; i < count; ++i) {
+                if (modes[i] && modes[i]->refresh_rate > bestHz) {
+                    bestHz = modes[i]->refresh_rate;
+                }
+            }
+            SDL_free(modes);
+        }
+        if (bestHz <= 0.0f) {
+            if (const SDL_DisplayMode* cur = SDL_GetCurrentDisplayMode(displayId)) {
+                bestHz = cur->refresh_rate;
+            }
+        }
+    }
+
+    if (bestHz >= 118.0f) return 120.0f;
+    if (bestHz >= 88.0f)  return 90.0f;
+    if (bestHz >= 58.0f)  return 60.0f;
+    return 120.0f;
+}
 
 // Always acquire the live Android Surface after startup or Activity resume
 static ANativeWindow* acquireFreshNativeWindow(SDL_Window* window) {
@@ -88,7 +123,7 @@ static void releaseSwapChainSafely(AppState* app) {
     }
 }
 
-// Safe on minSdk 26; syncs Android 11+ (API 30+) display cleanly to 120Hz
+// Safe on minSdk 26; syncs Android 11+ (API 30+) display cleanly to target Hz
 static void setNativeWindowFrameRate(ANativeWindow* nativeWindow, float hz) {
     if (!nativeWindow) return;
     using SetFrameRateFn = int32_t (*)(ANativeWindow*, float, int8_t);
@@ -100,7 +135,7 @@ static void setNativeWindowFrameRate(ANativeWindow* nativeWindow, float hz) {
 }
 
 static void updateViewport(AppState* app, int w, int h) {
-    if (w <= 0 || h <= 0) return;
+    if (w <= 0 || h <= 0 || !app->ctx.view || !app->uiView || !app->ctx.camera) return;
     app->ctx.width = w;
     app->ctx.height = h;
 
@@ -137,23 +172,36 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[]) {
         return SDL_APP_FAILURE;
     }
 
+    app->targetFps = detectTargetFps(app->window);
+    app->targetFrameNs = static_cast<Uint64>(1'000'000'000.0 / static_cast<double>(app->targetFps));
+
     app->nativeWindow = acquireFreshNativeWindow(app->window);
     if (!app->nativeWindow) {
         SDL_Log("Failed to acquire ANativeWindow");
         return SDL_APP_FAILURE;
     }
 
-    setNativeWindowFrameRate(app->nativeWindow, TARGET_FPS);
+    setNativeWindowFrameRate(app->nativeWindow, app->targetFps);
 
     app->ctx.engine = filament::Engine::create(filament::Engine::Backend::OPENGL);
+    if (!app->ctx.engine) {
+        SDL_Log("Filament Engine::create failed");
+        return SDL_APP_FAILURE;
+    }
+
     app->swapChain = app->ctx.engine->createSwapChain(app->nativeWindow);
     app->renderer = app->ctx.engine->createRenderer();
     app->ctx.scene = app->ctx.engine->createScene();
     app->ctx.view = app->ctx.engine->createView();
     app->uiView = app->ctx.engine->createView();
 
+    if (!app->swapChain || !app->renderer || !app->ctx.scene || !app->ctx.view || !app->uiView) {
+        SDL_Log("Failed to create core Filament objects");
+        return SDL_APP_FAILURE;
+    }
+
     filament::Renderer::DisplayInfo displayInfo{};
-    displayInfo.refreshRate = TARGET_FPS;
+    displayInfo.refreshRate = app->targetFps;
     app->renderer->setDisplayInfo(displayInfo);
 
     filament::Renderer::FrameRateOptions frameOpts{};
@@ -174,6 +222,10 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[]) {
     app->colorGrading = filament::ColorGrading::Builder()
                             .toneMapper(&toneMapper)
                             .build(*app->ctx.engine);
+    if (!app->colorGrading) {
+        SDL_Log("Failed to build Filament ColorGrading");
+        return SDL_APP_FAILURE;
+    }
     app->ctx.view->setColorGrading(app->colorGrading);
     app->ctx.view->setPostProcessingEnabled(true);
     app->ctx.view->setAntiAliasing(filament::View::AntiAliasing::FXAA);
@@ -181,6 +233,10 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[]) {
 
     app->cameraEntity = utils::EntityManager::get().create();
     app->ctx.camera = app->ctx.engine->createCamera(app->cameraEntity);
+    if (!app->ctx.camera) {
+        SDL_Log("Failed to create Filament Camera");
+        return SDL_APP_FAILURE;
+    }
     app->ctx.camera->lookAt({0.0, 1.5, 4.0}, {0.0, 0.0, 0.0}, {0.0, 1.0, 0.0});
 
     app->ctx.view->setScene(app->ctx.scene);
@@ -189,6 +245,10 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[]) {
     app->ctx.skybox = filament::Skybox::Builder()
                           .color({0.07f, 0.13f, 0.22f, 1.0f})
                           .build(*app->ctx.engine);
+    if (!app->ctx.skybox) {
+        SDL_Log("Failed to build default Filament Skybox");
+        return SDL_APP_FAILURE;
+    }
     app->ctx.scene->setSkybox(app->ctx.skybox);
 
     app->uiView->setPostProcessingEnabled(false);
@@ -208,6 +268,7 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[]) {
     for (IAction* action : ActionRegistry::all()) {
         action->onInit(app->ctx);
     }
+    app->actionsInitialized = true;
 
     Uint64 now = SDL_GetTicksNS();
     app->lastFrameNs = now;
@@ -217,6 +278,7 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[]) {
 
 SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event) {
     auto* app = static_cast<AppState*>(appstate);
+    if (!app || !app->imgui) return SDL_APP_CONTINUE;
     ImGuiIO& io = ImGui::GetIO();
 
     switch (event->type) {
@@ -225,6 +287,8 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event) {
 
         case SDL_EVENT_WILL_ENTER_BACKGROUND:
             app->paused = true;
+            app->uiFingerActive = false;
+            app->ctx.uiWantsTouch = false;
             releaseSwapChainSafely(app);
             break;
 
@@ -241,32 +305,58 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event) {
             break;
         }
 
-        case SDL_EVENT_FINGER_DOWN:
-            app->clearHoverAfterFrame = false;
-            io.AddMousePosEvent(event->tfinger.x * io.DisplaySize.x,
-                                event->tfinger.y * io.DisplaySize.y);
-            io.AddMouseButtonEvent(0, true);
+        case SDL_EVENT_FINGER_DOWN: {
+            const float lx = event->tfinger.x * io.DisplaySize.x;
+            const float ly = event->tfinger.y * io.DisplaySize.y;
+            const bool hitUi = app->ctx.isPointOverUi(lx, ly) || io.WantCaptureMouse;
+            if (hitUi && !app->uiFingerActive) {
+                app->uiFingerActive = true;
+                app->uiFingerId = event->tfinger.fingerID;
+                app->clearHoverAfterFrame = false;
+                io.AddMousePosEvent(lx, ly);
+                io.AddMouseButtonEvent(0, true);
+            }
+            app->ctx.uiWantsTouch = (app->uiFingerActive && event->tfinger.fingerID == app->uiFingerId);
             break;
+        }
+
+        case SDL_EVENT_FINGER_MOTION: {
+            if (app->uiFingerActive && event->tfinger.fingerID == app->uiFingerId) {
+                io.AddMousePosEvent(event->tfinger.x * io.DisplaySize.x,
+                                    event->tfinger.y * io.DisplaySize.y);
+                app->ctx.uiWantsTouch = true;
+            } else {
+                app->ctx.uiWantsTouch = false;
+            }
+            break;
+        }
 
         case SDL_EVENT_FINGER_UP:
-            io.AddMousePosEvent(event->tfinger.x * io.DisplaySize.x,
-                                event->tfinger.y * io.DisplaySize.y);
-            io.AddMouseButtonEvent(0, false);
-            app->clearHoverAfterFrame = true;
+        case SDL_EVENT_FINGER_CANCELED: {
+            if (app->uiFingerActive && event->tfinger.fingerID == app->uiFingerId) {
+                io.AddMousePosEvent(event->tfinger.x * io.DisplaySize.x,
+                                    event->tfinger.y * io.DisplaySize.y);
+                io.AddMouseButtonEvent(0, false);
+                app->clearHoverAfterFrame = true;
+                app->uiFingerActive = false;
+                app->ctx.uiWantsTouch = true;
+            } else {
+                app->ctx.uiWantsTouch = false;
+            }
             break;
-
-        case SDL_EVENT_FINGER_MOTION:
-            io.AddMousePosEvent(event->tfinger.x * io.DisplaySize.x,
-                                event->tfinger.y * io.DisplaySize.y);
-            break;
+        }
 
         default:
+            app->ctx.uiWantsTouch = app->uiFingerActive || io.WantCaptureMouse;
             break;
     }
 
-    app->ctx.uiWantsTouch = io.WantCaptureMouse;
     for (IAction* action : ActionRegistry::all()) {
         action->onEvent(app->ctx, *event);
+    }
+
+    if (event->type == SDL_EVENT_FINGER_UP || event->type == SDL_EVENT_FINGER_CANCELED) {
+        app->ctx.uiWantsTouch = app->uiFingerActive;
     }
 
     return SDL_APP_CONTINUE;
@@ -274,7 +364,7 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event) {
 
 SDL_AppResult SDL_AppIterate(void* appstate) {
     auto* app = static_cast<AppState*>(appstate);
-    if (app->paused) {
+    if (!app || app->paused) {
         SDL_Delay(16);
         return SDL_APP_CONTINUE;
     }
@@ -288,8 +378,14 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
         }
         releaseSwapChainSafely(app);
         app->nativeWindow = freshWindow;
-        setNativeWindowFrameRate(app->nativeWindow, TARGET_FPS);
+        setNativeWindowFrameRate(app->nativeWindow, app->targetFps);
         app->swapChain = app->ctx.engine->createSwapChain(app->nativeWindow);
+        if (!app->swapChain) {
+            ANativeWindow_release(app->nativeWindow);
+            app->nativeWindow = nullptr;
+            SDL_Delay(16);
+            return SDL_APP_CONTINUE;
+        }
 
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(app->window, &w, &h);
@@ -303,15 +399,16 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
 
     Uint64 frameStartNs = SDL_GetTicksNS();
     float dt = static_cast<float>(frameStartNs - app->lastFrameNs) / 1e9f;
-    if (dt <= 0.0f || dt > 0.25f) dt = 1.0f / TARGET_FPS;
+    if (dt <= 0.0f || dt > 0.25f) dt = 1.0f / app->targetFps;
     app->lastFrameNs = frameStartNs;
 
-    app->ctx.uiWantsTouch = ImGui::GetIO().WantCaptureMouse;
+    app->ctx.uiWantsTouch = app->uiFingerActive || ImGui::GetIO().WantCaptureMouse;
     for (IAction* action : ActionRegistry::all()) {
         action->onUpdate(app->ctx, dt);
     }
 
     app->imgui->render(dt, [app](filament::Engine*, filament::View*) {
+        app->ctx.uiRects.clear();
         for (IAction* action : ActionRegistry::all()) {
             action->onGui(app->ctx);
         }
@@ -340,8 +437,8 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
     }
 
     Uint64 elapsedNs = SDL_GetTicksNS() - frameStartNs;
-    if (elapsedNs < TARGET_FRAME_NS) {
-        SDL_DelayNS(TARGET_FRAME_NS - elapsedNs);
+    if (elapsedNs < app->targetFrameNs) {
+        SDL_DelayNS(app->targetFrameNs - elapsedNs);
     }
 
     return SDL_APP_CONTINUE;
@@ -351,23 +448,36 @@ void SDL_AppQuit(void* appstate, SDL_AppResult result) {
     auto* app = static_cast<AppState*>(appstate);
     if (!app) return;
 
-    for (IAction* action : ActionRegistry::all()) {
-        action->onShutdown(app->ctx);
+    if (app->actionsInitialized) {
+        for (IAction* action : ActionRegistry::all()) {
+            action->onShutdown(app->ctx);
+        }
     }
 
     delete app->imgui;
+    app->imgui = nullptr;
+
     if (app->ctx.engine) {
+        if (app->ctx.scene) {
+            app->ctx.scene->setSkybox(nullptr);
+            app->ctx.scene->setIndirectLight(nullptr);
+        }
         if (app->ctx.indirectLight) app->ctx.engine->destroy(app->ctx.indirectLight);
         if (app->ctx.skybox) app->ctx.engine->destroy(app->ctx.skybox);
         if (app->colorGrading) app->ctx.engine->destroy(app->colorGrading);
-        app->ctx.engine->destroyCameraComponent(app->cameraEntity);
-        utils::EntityManager::get().destroy(app->cameraEntity);
-        app->ctx.engine->destroy(app->uiView);
-        app->ctx.engine->destroy(app->ctx.view);
-        app->ctx.engine->destroy(app->ctx.scene);
-        app->ctx.engine->destroy(app->renderer);
+        if (!app->cameraEntity.isNull()) {
+            app->ctx.engine->destroyCameraComponent(app->cameraEntity);
+            utils::EntityManager::get().destroy(app->cameraEntity);
+        }
+        if (app->uiView) app->ctx.engine->destroy(app->uiView);
+        if (app->ctx.view) app->ctx.engine->destroy(app->ctx.view);
+        if (app->ctx.scene) app->ctx.engine->destroy(app->ctx.scene);
+        if (app->renderer) app->ctx.engine->destroy(app->renderer);
         releaseSwapChainSafely(app);
         filament::Engine::destroy(&app->ctx.engine);
+    } else if (app->nativeWindow) {
+        ANativeWindow_release(app->nativeWindow);
+        app->nativeWindow = nullptr;
     }
 
     if (app->window) SDL_DestroyWindow(app->window);
