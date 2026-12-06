@@ -8,6 +8,7 @@
 #include <filament/Skybox.h>
 #include <filament/View.h>
 #include <imgui.h>
+#include <functional>
 #include <vector>
 
 struct UiRect {
@@ -28,9 +29,12 @@ struct EngineContext {
     int height = 0;
     float fps = 0.0f;
     bool uiWantsTouch = false;
+    int activeTopPanel = 0; // 0 = closed, 1 = Sky, 2 = Ground, 3 = Sun...
     std::vector<UiRect> uiRects;
 
-    // Call once inside every ImGui::Begin() block so touch hit-testing is exact on frame 0
+    // Registered by GroundAction so camera, player & future vehicles stay cleanly on terrain
+    std::function<float(float, float)> sampleGroundHeight;
+
     void recordGuiWindow() {
         ImVec2 pos = ImGui::GetWindowPos();
         ImVec2 size = ImGui::GetWindowSize();
