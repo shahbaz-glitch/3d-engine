@@ -10,10 +10,11 @@ env:
   TARGET_SDK: "36"
   MIN_SDK: "26"
   BUILD_TOOLS: "36.1.0"
-  AGP_VERSION: "9.4.0"
-  GRADLE_VERSION: "9.8.2"
+  AGP_VERSION: "9.5.0"
+  GRADLE_VERSION: "9.9.3"
   NDK_VERSION: "30.0.16248370"
-  SDL3_VERSION: "3.4.18"
+  SDL3_VERSION: "3.4.22"
+  FILAMENT_VERSION: "v1.81.1"
 
 jobs:
   build-apk:
@@ -60,8 +61,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build clang libc++-dev libc++abi-dev
 
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses \vert{}\vert{} true$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
             "platforms;android-${COMPILE_SDK}" \
             "build-tools;${BUILD_TOOLS}" \
             "cmake;3.31.6"
@@ -71,24 +71,17 @@ jobs:
 
           echo "NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> $GITHUB_ENV
 
-      - name: Resolve Latest Filament Release Tag
-        id: filament_meta
-        run: |
-          TAG=$(curl -s https://api.github.com/repos/google/filament/releases/latest | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-          echo "tag=${TAG:-main}" >> $GITHUB_OUTPUT
-          echo "Using Filament: ${TAG:-main}"
-
-      - name: Restore Filament Cache (arm64-v8a + gltfio + iblprefilter)
+      - name: Restore Filament Cache (${{ env.FILAMENT_VERSION }})
         id: cache-filament
         uses: actions/cache/restore@v5
         with:
           path: prebuilt/filament-arm64
-          key: filament-arm64-${{ steps.filament_meta.outputs.tag }}-ndk-${{ env.NDK_VERSION }}-gles32-full-v6
+          key: filament-arm64-${{ env.FILAMENT_VERSION }}-ndk-${{ env.NDK_VERSION }}-gles32-full-v6
 
-      - name: Build Filament (arm64-v8a, OpenGL ES 3.2 + filagui + gltfio + iblprefilter)
+      - name: Build Filament (${{ env.FILAMENT_VERSION }}, arm64-v8a, OpenGL ES 3.2)
         if: steps.cache-filament.outputs.cache-hit != 'true'
         run: |
-          git clone --depth 1 --branch "${{ steps.filament_meta.outputs.tag }}" \
+          git clone --depth 1 --branch "${FILAMENT_VERSION}" \
             https://github.com/google/filament.git third_party/filament
 
           # 1. Host tools (matc, resgen, cmgen, uberz)
@@ -125,7 +118,7 @@ jobs:
           TARGETS="filament backend filagui imgui ibl ktxreader image camutils gltfio_core"
           for opt in filament-iblprefilter uberarchive; do
             if ninja -C build-filament-android -t query "$opt" >/dev/null 2>&1; then
-              TARGETS="$TARGETS $opt"
+              TARGETS="$TARGETS$opt"
             fi
           done
           echo "Building Filament targets: $TARGETS"
@@ -207,17 +200,12 @@ jobs:
         uses: actions/cache/save@v5
         with:
           path: prebuilt/filament-arm64
-          key: filament-arm64-${{ steps.filament_meta.outputs.tag }}-ndk-${{ env.NDK_VERSION }}-gles32-full-v6
+          key: filament-arm64-${{ env.FILAMENT_VERSION }}-ndk-${{ env.NDK_VERSION }}-gles32-full-v6
 
       - name: Fetch SDL3 (${{ env.SDL3_VERSION }})
         run: |
-          if ! git clone --depth 1 --branch "release-${SDL3_VERSION}" \
-            https://github.com/libsdl-org/SDL.git third_party/SDL; then
-            echo "Tag release-${SDL3_VERSION} not found, falling back to latest release-3.* tag..."
-            LATEST_SDL3=$(git ls-remote --tags --refs https://github.com/libsdl-org/SDL.git "refs/tags/release-3.*" | awk -F/ '{print $NF}' | sort -V | tail -n 1)
-            echo "Using SDL3 tag: ${LATEST_SDL3}"
-            git clone --depth 1 --branch "${LATEST_SDL3}" https://github.com/libsdl-org/SDL.git third_party/SDL
-          fi
+          git clone --depth 1 --branch "release-${SDL3_VERSION}" \
+            https://github.com/libsdl-org/SDL.git third_party/SDL
 
       - name: Generate Android Gradle Project
         run: |
@@ -276,7 +264,7 @@ jobs:
                   minSdk = ${MIN_SDK}
                   targetSdk = ${TARGET_SDK}
                   versionCode = 1
-                  versionName = "1.0-step2"
+                  versionName = "1.0-step2-clean"
 
                   ndk {
                       abiFilters += "arm64-v8a"
@@ -335,7 +323,7 @@ jobs:
           </manifest>
           EOF
 
-          # MainActivity.java (SDL3 + Android Gallery/HDR Picker bridge)
+          # MainActivity.java (SDL3 + Memory-Safe Android Gallery/HDR Picker)
           cat << 'EOF' > app/src/main/java/com/myengine/MainActivity.java
           package com.myengine;
 
@@ -348,6 +336,7 @@ jobs:
 
           public class MainActivity extends SDLActivity {
               private static final int REQ_PICK_SKYBOX = 1001;
+              private static final int MAX_SKYBOX_BYTES = 64 * 1024 * 1024; // 64 MiB cap
 
               private static native void nativeOnSkyboxBytes(byte[] data);
 
@@ -380,8 +369,14 @@ jobs:
                                    ByteArrayOutputStream os = new ByteArrayOutputStream()) {
                                   if (is == null) return;
                                   byte[] chunk = new byte[65536];
+                                  int total = 0;
                                   int read;
                                   while ((read = is.read(chunk)) != -1) {
+                                      total += read;
+                                      if (total > MAX_SKYBOX_BYTES) {
+                                          nativeOnSkyboxBytes(new byte[0]);
+                                          return;
+                                      }
                                       os.write(chunk, 0, read);
                                   }
                                   nativeOnSkyboxBytes(os.toByteArray());
