@@ -1,0 +1,50 @@
+material {
+    name : GroundPBR,
+    shadingModel : lit,
+    parameters : [
+        { type : float3, name : baseColor },
+        { type : float3, name : slopeColor },
+        { type : float3, name : gridColor },
+        { type : float,  name : roughness },
+        { type : float,  name : metallic },
+        { type : float,  name : gridStrength },
+        { type : float,  name : gridScale },
+        { type : float,  name : slopeBlend }
+    ]
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+
+        vec3 worldPos = getWorldPosition();
+        vec3 worldNormal = normalize(getWorldNormalVector());
+
+        // Smooth slope blending: flat ground -> baseColor, steep slopes -> slopeColor
+        float flatness = clamp(worldNormal.y, 0.0, 1.0);
+        float slope = smoothstep(0.65, 0.92, flatness);
+        float rockMix = (1.0 - slope) * clamp(materialParams.slopeBlend, 0.0, 1.0);
+        vec3 surfaceCol = mix(materialParams.baseColor, materialParams.slopeColor, rockMix);
+
+        // Anti-aliased world-space grid with smooth outer distance fade
+        float gs = max(materialParams.gridScale, 0.25);
+        vec2 coord = worldPos.xz / gs;
+        vec2 grid = abs(fract(coord - 0.5) - 0.5) / max(fwidth(coord), vec2(0.0001));
+        float minorLine = 1.0 - min(min(grid.x, grid.y), 1.0);
+
+        vec2 majorCoord = worldPos.xz / (gs * 5.0);
+        vec2 majorGrid = abs(fract(majorCoord - 0.5) - 0.5) / max(fwidth(majorCoord), vec2(0.0001));
+        float majorLine = 1.0 - min(min(majorGrid.x, majorGrid.y), 1.0);
+
+        float lineMask = max(minorLine * 0.45, majorLine * 0.9);
+        float dist = length(worldPos.xz);
+        float distFade = 1.0 - smoothstep(30.0, 95.0, dist);
+        float gridMix = lineMask * distFade * clamp(materialParams.gridStrength, 0.0, 1.0);
+
+        vec3 finalColor = mix(surfaceCol, materialParams.gridColor, gridMix);
+
+        material.baseColor.rgb = finalColor;
+        material.roughness = clamp(materialParams.roughness + rockMix * 0.12 - gridMix * 0.08, 0.08, 1.0);
+        material.metallic = clamp(materialParams.metallic, 0.0, 1.0);
+    }
+}
