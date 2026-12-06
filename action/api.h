@@ -10,6 +10,13 @@
 #include <imgui.h>
 #include <vector>
 
+struct UiRect {
+    float x = 0.0f;
+    float y = 0.0f;
+    float w = 0.0f;
+    float h = 0.0f;
+};
+
 struct EngineContext {
     filament::Engine* engine = nullptr;
     filament::Scene* scene = nullptr;
@@ -21,6 +28,23 @@ struct EngineContext {
     int height = 0;
     float fps = 0.0f;
     bool uiWantsTouch = false;
+    std::vector<UiRect> uiRects;
+
+    // Call once inside every ImGui::Begin() block so touch hit-testing is exact on frame 0
+    void recordGuiWindow() {
+        ImVec2 pos = ImGui::GetWindowPos();
+        ImVec2 size = ImGui::GetWindowSize();
+        uiRects.push_back({pos.x, pos.y, size.x, size.y});
+    }
+
+    bool isPointOverUi(float x, float y) const {
+        for (const auto& r : uiRects) {
+            if (x >= r.x && x <= (r.x + r.w) && y >= r.y && y <= (r.y + r.h)) {
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 struct IAction {
