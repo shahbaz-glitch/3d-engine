@@ -49,8 +49,7 @@ namespace {
 
     enum class GroundMode : int {
         Flat = 0,
-        Hills = 1,
-        Heightmap = 2
+        Heightmap = 1
     };
 
     // Compact 20-byte vertex: FLOAT3 position + SHORT4 normalized TBN quaternion
@@ -66,9 +65,10 @@ namespace {
     using VertexBufferPtr = std::unique_ptr<GroundVertex[], MallocDeleter>;
 
     struct StbiDeleter {
-        void operator()(float* ptr) const noexcept { stbi_image_free(ptr); }
+        void operator()(void* ptr) const noexcept { stbi_image_free(ptr); }
     };
     using StbiFloatPtr = std::unique_ptr<float, StbiDeleter>;
+    using StbiU16Ptr = std::unique_ptr<stbi_us, StbiDeleter>;
 
     inline int16_t packSnorm16(float v) {
         return static_cast<int16_t>(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f));
@@ -133,66 +133,69 @@ namespace {
         qw = std::max<int16_t>(1, packSnorm16(w * invQ));
     }
 
-    inline float hash2D(int x, int z) {
-        uint32_t h = static_cast<uint32_t>(x) * 374761393u + static_cast<uint32_t>(z) * 668265263u;
-        h = (h ^ (h >> 13)) * 1274126177u;
-        return static_cast<float>((h ^ (h >> 16)) & 0xFFFFFFu) / static_cast<float>(0x1000000u);
-    }
+    // Separable [1, 2, 1]/4 Gaussian smoothing to remove 8-bit heightmap stair-stepping
+    void smoothHeightGrid(const std::vector<float>& src,
+                          std::vector<float>& dst,
+                          int w,
+                          int h,
+                          int passes,
+                          const std::atomic<bool>& cancel) {
+        const size_t count = static_cast<size_t>(w) * static_cast<size_t>(h);
+        dst = src;
+        std::vector<float> tmp(count);
 
-    inline float valueNoise(float x, float z) {
-        int xi = static_cast<int>(std::floor(x));
-        int zi = static_cast<int>(std::floor(z));
-        float xf = x - static_cast<float>(xi);
-        float zf = z - static_cast<float>(zi);
-
-        float u = xf * xf * xf * (xf * (xf * 6.0f - 15.0f) + 10.0f);
-        float v = zf * zf * zf * (zf * (zf * 6.0f - 15.0f) + 10.0f);
-
-        float a = hash2D(xi, zi);
-        float b = hash2D(xi + 1, zi);
-        float c = hash2D(xi, zi + 1);
-        float d = hash2D(xi + 1, zi + 1);
-
-        float x1 = a + (b - a) * u;
-        float x2 = c + (d - c) * u;
-        return x1 + (x2 - x1) * v;
-    }
-
-    inline float sampleProceduralHills(float worldX, float worldZ, float maxHeight) {
-        float nx = worldX * 0.022f;
-        float nz = worldZ * 0.022f;
-
-        float sum = 0.0f;
-        float amp = 0.55f;
-        float freq = 1.0f;
-        for (int oct = 0; oct < 4; ++oct) {
-            sum += valueNoise(nx * freq + 17.3f * oct, nz * freq - 11.7f * oct) * amp;
-            freq *= 2.05f;
-            amp *= 0.48f;
+        for (int p = 0; p < passes; ++p) {
+            for (int y = 0; y < h; ++y) {
+                if (cancel.load()) return;
+                const size_t row = static_cast<size_t>(y) * w;
+                for (int x = 0; x < w; ++x) {
+                    int xl = std::max(0, x - 1);
+                    int xr = std::min(w - 1, x + 1);
+                    tmp[row + x] = 0.25f * dst[row + xl] + 0.50f * dst[row + x] + 0.25f * dst[row + xr];
+                }
+            }
+            for (int y = 0; y < h; ++y) {
+                if (cancel.load()) return;
+                int yu = std::max(0, y - 1);
+                int yd = std::min(h - 1, y + 1);
+                const size_t rowU = static_cast<size_t>(yu) * w;
+                const size_t rowC = static_cast<size_t>(y) * w;
+                const size_t rowD = static_cast<size_t>(yd) * w;
+                for (int x = 0; x < w; ++x) {
+                    dst[rowC + x] = 0.25f * tmp[rowU + x] + 0.50f * tmp[rowC + x] + 0.25f * tmp[rowD + x];
+                }
+            }
         }
-
-        float dist = std::sqrt(worldX * worldX + worldZ * worldZ);
-        float centerMask = std::clamp((dist - 4.0f) / 22.0f, 0.0f, 1.0f);
-        centerMask = centerMask * centerMask * (3.0f - 2.0f * centerMask);
-        float blended = sum * (0.22f + 0.78f * centerMask);
-        return (blended - 0.18f) * maxHeight;
     }
 
-    // Chunk-ready height provider: queries exact world height for Flat, Hills, or Heightmap
+    // Chunk-ready height provider: queries exact world height for Flat or Heightmap
     struct HeightSource {
         GroundMode mode = GroundMode::Flat;
         float heightScale = 10.0f;
+        bool smoothEnabled = true;
+
         int mapW = 0;
         int mapH = 0;
-        std::vector<float> mapSamples;
+        bool isHdrMap = false;
+        std::vector<float> rawSamples;        // Linear normalized [0..1]
+        std::vector<float> smoothSamples;     // Anti-staircase smoothed [0..1]
+        std::vector<float> cachedBaseHeights; // Pre-sampled 161x161 [0..1] for instant Height slider
 
         bool hasMap() const {
+            const size_t expected = static_cast<size_t>(mapW) * static_cast<size_t>(mapH);
             return mapW > 1 && mapH > 1 &&
-                   mapSamples.size() == static_cast<size_t>(mapW) * static_cast<size_t>(mapH);
+                   rawSamples.size() == expected &&
+                   smoothSamples.size() == expected;
+        }
+
+        const std::vector<float>& activeSamples() const {
+            return smoothEnabled ? smoothSamples : rawSamples;
         }
 
         float sampleNormalizedMap(float u, float v) const {
             if (!hasMap()) return 0.0f;
+            const auto& samples = activeSamples();
+
             float fx = std::clamp(u, 0.0f, 1.0f) * static_cast<float>(mapW - 1);
             float fy = std::clamp(v, 0.0f, 1.0f) * static_cast<float>(mapH - 1);
 
@@ -203,22 +206,34 @@ namespace {
             float tx = fx - static_cast<float>(x0);
             float ty = fy - static_cast<float>(y0);
 
-            float h00 = mapSamples[static_cast<size_t>(y0) * mapW + x0];
-            float h10 = mapSamples[static_cast<size_t>(y0) * mapW + x1];
-            float h01 = mapSamples[static_cast<size_t>(y1) * mapW + x0];
-            float h11 = mapSamples[static_cast<size_t>(y1) * mapW + x1];
+            float h00 = samples[static_cast<size_t>(y0) * mapW + x0];
+            float h10 = samples[static_cast<size_t>(y0) * mapW + x1];
+            float h01 = samples[static_cast<size_t>(y1) * mapW + x0];
+            float h11 = samples[static_cast<size_t>(y1) * mapW + x1];
 
             float top = h00 + (h10 - h00) * tx;
             float bot = h01 + (h11 - h01) * tx;
             return top + (bot - top) * ty;
         }
 
-        float sampleWorld(float worldX, float worldZ) const {
-            if (mode == GroundMode::Flat) return 0.0f;
-            if (mode == GroundMode::Hills) {
-                return sampleProceduralHills(worldX, worldZ, heightScale);
+        void rebuildBaseGrid() {
+            cachedBaseHeights.resize(VERTEX_COUNT);
+            if (!hasMap()) {
+                std::fill(cachedBaseHeights.begin(), cachedBaseHeights.end(), 0.0f);
+                return;
             }
-            if (!hasMap()) return 0.0f;
+            const float invCells = 1.0f / static_cast<float>(GRID_CELLS);
+            for (uint32_t iz = 0; iz < GRID_VERTS; ++iz) {
+                float v = static_cast<float>(iz) * invCells;
+                for (uint32_t ix = 0; ix < GRID_VERTS; ++ix) {
+                    float u = static_cast<float>(ix) * invCells;
+                    cachedBaseHeights[iz * GRID_VERTS + ix] = sampleNormalizedMap(u, v);
+                }
+            }
+        }
+
+        float sampleWorld(float worldX, float worldZ) const {
+            if (mode == GroundMode::Flat || !hasMap()) return 0.0f;
             float u = (worldX + WORLD_HALF) / WORLD_SIZE;
             float v = (worldZ + WORLD_HALF) / WORLD_SIZE;
             return sampleNormalizedMap(u, v) * heightScale;
@@ -228,11 +243,14 @@ namespace {
     struct DecodedHeightmap {
         int w = 0;
         int h = 0;
-        std::vector<float> samples;
+        bool isHdr = false;
+        std::vector<float> rawSamples;
+        std::vector<float> smoothSamples;
         bool ok = false;
         std::string errorMsg;
     };
 
+    // Off-thread linear heightmap decode: 16-bit linear for PNG/JPG/BMP/TGA, linear float for HDR
     std::unique_ptr<DecodedHeightmap> decodeHeightmapOnCpu(const std::vector<uint8_t>& bytes,
                                                            const std::atomic<bool>& cancel) {
         auto out = std::make_unique<DecodedHeightmap>();
@@ -255,11 +273,26 @@ namespace {
         }
 
         int w = 0, h = 0, comp = 0;
-        StbiFloatPtr raw(stbi_loadf_from_memory(
-            bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp, 1));
-        if (!raw || w < 2 || h < 2) {
-            out->errorMsg = "Decode Failed";
-            return out;
+        const bool isHdr = (stbi_is_hdr_from_memory(bytes.data(), static_cast<int>(bytes.size())) != 0);
+        out->isHdr = isHdr;
+
+        StbiFloatPtr hdrPixels;
+        StbiU16Ptr ldr16Pixels;
+        if (isHdr) {
+            hdrPixels.reset(stbi_loadf_from_memory(
+                bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp, 1));
+            if (!hdrPixels || w < 2 || h < 2) {
+                out->errorMsg = "HDR Decode Failed";
+                return out;
+            }
+        } else {
+            // stbi_load_16 preserves true linear values (no gamma 2.2 curve) and full 16-bit PNG depth
+            ldr16Pixels.reset(stbi_load_16_from_memory(
+                bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp, 1));
+            if (!ldr16Pixels || w < 2 || h < 2) {
+                out->errorMsg = "Decode Failed";
+                return out;
+            }
         }
         if (cancel.load()) return out;
 
@@ -273,39 +306,65 @@ namespace {
 
         out->w = dstW;
         out->h = dstH;
-        out->samples.resize(static_cast<size_t>(dstW) * static_cast<size_t>(dstH));
+        out->rawSamples.resize(static_cast<size_t>(dstW) * static_cast<size_t>(dstH));
 
-        const float* src = raw.get();
+        const float* hdrSrc = hdrPixels.get();
+        const stbi_us* u16Src = ldr16Pixels.get();
+        constexpr float INV_U16 = 1.0f / 65535.0f;
+
         float minV = 1e9f;
         float maxV = -1e9f;
 
+        // Area-averaged downsampling preserves peaks & slopes cleanly without aliasing
         for (int y = 0; y < dstH; ++y) {
             if (cancel.load()) return out;
-            int sy = std::min(h - 1, static_cast<int>((static_cast<float>(y) + 0.5f) * h / dstH));
+            int sy0 = (y * h) / dstH;
+            int sy1 = std::max(sy0 + 1, ((y + 1) * h) / dstH);
+            sy1 = std::min(sy1, h);
+
             for (int x = 0; x < dstW; ++x) {
-                int sx = std::min(w - 1, static_cast<int>((static_cast<float>(x) + 0.5f) * w / dstW));
-                float v = src[static_cast<size_t>(sy) * w + sx];
-                if (!std::isfinite(v)) v = 0.0f;
-                out->samples[static_cast<size_t>(y) * dstW + x] = v;
-                minV = std::min(minV, v);
-                maxV = std::max(maxV, v);
+                int sx0 = (x * w) / dstW;
+                int sx1 = std::max(sx0 + 1, ((x + 1) * w) / dstW);
+                sx1 = std::min(sx1, w);
+
+                float sum = 0.0f;
+                int count = 0;
+                for (int sy = sy0; sy < sy1; ++sy) {
+                    const size_t row = static_cast<size_t>(sy) * w;
+                    for (int sx = sx0; sx < sx1; ++sx) {
+                        float v = isHdr ? hdrSrc[row + sx]
+                                        : static_cast<float>(u16Src[row + sx]) * INV_U16;
+                        if (!std::isfinite(v)) v = 0.0f;
+                        sum += v;
+                        ++count;
+                    }
+                }
+
+                float avg = (count > 0) ? (sum / static_cast<float>(count)) : 0.0f;
+                out->rawSamples[static_cast<size_t>(y) * dstW + x] = avg;
+                minV = std::min(minV, avg);
+                maxV = std::max(maxV, avg);
             }
         }
 
         float range = maxV - minV;
         if (range > 1e-5f) {
             float invRange = 1.0f / range;
-            for (float& v : out->samples) {
+            for (float& v : out->rawSamples) {
                 v = (v - minV) * invRange;
             }
         } else {
-            std::fill(out->samples.begin(), out->samples.end(), 0.0f);
+            std::fill(out->rawSamples.begin(), out->rawSamples.end(), 0.0f);
         }
+
+        smoothHeightGrid(out->rawSamples, out->smoothSamples, dstW, dstH, 2, cancel);
+        if (cancel.load()) return out;
 
         out->ok = true;
         return out;
     }
 
+    // Fast vertex & normal generation using the cached normalized base grid
     bool buildPatchVertices(const HeightSource& source,
                             VertexBufferPtr& outVerts,
                             float& outMinY,
@@ -314,22 +373,45 @@ namespace {
             std::malloc(static_cast<size_t>(VERTEX_COUNT) * sizeof(GroundVertex))));
         if (!outVerts) return false;
 
+        GroundVertex* dst = outVerts.get();
+
+        // Fast path for flat ground (or heightmap mode before an image is picked)
+        if (source.mode == GroundMode::Flat || !source.hasMap() ||
+            source.cachedBaseHeights.size() != VERTEX_COUNT) {
+            int16_t qx, qy, qz, qw;
+            packNormalToQuat(0.0f, 1.0f, 0.0f, qx, qy, qz, qw);
+
+            for (uint32_t iz = 0; iz < GRID_VERTS; ++iz) {
+                float wz = -WORLD_HALF + static_cast<float>(iz) * CELL_STEP;
+                for (uint32_t ix = 0; ix < GRID_VERTS; ++ix) {
+                    float wx = -WORLD_HALF + static_cast<float>(ix) * CELL_STEP;
+                    GroundVertex& v = dst[iz * GRID_VERTS + ix];
+                    v.px = wx;
+                    v.py = 0.0f;
+                    v.pz = wz;
+                    v.qx = qx;
+                    v.qy = qy;
+                    v.qz = qz;
+                    v.qw = qw;
+                }
+            }
+            outMinY = 0.0f;
+            outMaxY = 0.0f;
+            return true;
+        }
+
         std::vector<float> heights(VERTEX_COUNT);
         outMinY = 1e9f;
         outMaxY = -1e9f;
+        const float scale = source.heightScale;
 
-        for (uint32_t iz = 0; iz < GRID_VERTS; ++iz) {
-            float wz = -WORLD_HALF + static_cast<float>(iz) * CELL_STEP;
-            for (uint32_t ix = 0; ix < GRID_VERTS; ++ix) {
-                float wx = -WORLD_HALF + static_cast<float>(ix) * CELL_STEP;
-                float h = source.sampleWorld(wx, wz);
-                heights[iz * GRID_VERTS + ix] = h;
-                outMinY = std::min(outMinY, h);
-                outMaxY = std::max(outMaxY, h);
-            }
+        for (uint32_t i = 0; i < VERTEX_COUNT; ++i) {
+            float h = source.cachedBaseHeights[i] * scale;
+            heights[i] = h;
+            outMinY = std::min(outMinY, h);
+            outMaxY = std::max(outMaxY, h);
         }
 
-        GroundVertex* dst = outVerts.get();
         for (uint32_t iz = 0; iz < GRID_VERTS; ++iz) {
             float wz = -WORLD_HALF + static_cast<float>(iz) * CELL_STEP;
             uint32_t zPrev = (iz > 0) ? (iz - 1) : 0;
@@ -563,11 +645,11 @@ class GroundAction : public IAction {
 
     void applyMaterialParams() {
         if (!matInstance) return;
-        const bool isFlat = (heightSource.mode == GroundMode::Flat);
+        const bool isTerrain = (heightSource.mode == GroundMode::Heightmap && heightSource.hasMap());
 
-        filament::math::float3 baseCol = isFlat
-            ? filament::math::float3{0.24f, 0.27f, 0.31f}
-            : filament::math::float3{0.24f, 0.34f, 0.21f};
+        filament::math::float3 baseCol = isTerrain
+            ? filament::math::float3{0.24f, 0.34f, 0.21f}
+            : filament::math::float3{0.24f, 0.27f, 0.31f};
         filament::math::float3 slopeCol = {0.36f, 0.34f, 0.31f};
         filament::math::float3 gridCol = {0.58f, 0.64f, 0.72f};
 
@@ -599,14 +681,14 @@ class GroundAction : public IAction {
             gridStrength = 0.45f;
             slopeBlend = 0.0f;
             statusText = "Flat 200m";
-        } else if (nextMode == GroundMode::Hills) {
-            gridStrength = 0.12f;
-            slopeBlend = 0.85f;
-            statusText = "Hills Ready";
-        } else {
+        } else if (heightSource.hasMap()) {
             gridStrength = 0.10f;
             slopeBlend = 0.85f;
-            statusText = heightSource.hasMap() ? "Map Ready" : "Pick Map Image";
+            statusText = heightSource.isHdrMap ? "Map Ready (HDR)" : "Map Ready (Linear)";
+        } else {
+            gridStrength = 0.45f;
+            slopeBlend = 0.0f;
+            statusText = "No Map Loaded";
         }
         applyMaterialParams();
         rebuildPatch(ctx);
@@ -668,7 +750,10 @@ public:
             if (completed->ok) {
                 heightSource.mapW = completed->w;
                 heightSource.mapH = completed->h;
-                heightSource.mapSamples = std::move(completed->samples);
+                heightSource.isHdrMap = completed->isHdr;
+                heightSource.rawSamples = std::move(completed->rawSamples);
+                heightSource.smoothSamples = std::move(completed->smoothSamples);
+                heightSource.rebuildBaseGrid();
                 switchMode(ctx, GroundMode::Heightmap);
             } else {
                 statusText = completed->errorMsg.empty() ? "Map Load Failed" : completed->errorMsg;
@@ -747,11 +832,9 @@ public:
                 if (active) ImGui::PopStyleColor();
             };
 
-            modeBtn("Flat", GroundMode::Flat, 64);
+            modeBtn("Flat", GroundMode::Flat, 103);
             ImGui::SameLine();
-            modeBtn("Hills", GroundMode::Hills, 68);
-            ImGui::SameLine();
-            modeBtn("Map", GroundMode::Heightmap, 66);
+            modeBtn("Heightmap", GroundMode::Heightmap, 104);
 
             const bool loading = workerBusy.load();
             if (loading) ImGui::BeginDisabled();
@@ -760,13 +843,20 @@ public:
             }
             if (loading) ImGui::EndDisabled();
 
+            const bool mapControlsDisabled = (heightSource.mode == GroundMode::Flat || !heightSource.hasMap());
+            if (mapControlsDisabled) ImGui::BeginDisabled();
+
             ImGui::SetNextItemWidth(145.0f);
-            bool heightDisabled = (heightSource.mode == GroundMode::Flat);
-            if (heightDisabled) ImGui::BeginDisabled();
             if (ImGui::SliderFloat("Height", &heightSource.heightScale, 1.0f, 35.0f, "%.1fm")) {
                 rebuildPatch(ctx);
             }
-            if (heightDisabled) ImGui::EndDisabled();
+
+            if (ImGui::Checkbox("Smooth Terrain", &heightSource.smoothEnabled)) {
+                heightSource.rebuildBaseGrid();
+                rebuildPatch(ctx);
+            }
+
+            if (mapControlsDisabled) ImGui::EndDisabled();
 
             ImGui::SetNextItemWidth(145.0f);
             if (ImGui::SliderFloat("Rough", &roughness, 0.10f, 1.0f, "%.2f")) {
